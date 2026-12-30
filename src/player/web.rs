@@ -449,7 +449,8 @@ mod tests {
 
     fn turn(prepare: impl FnOnce(&Shared, &mut Fake)) -> Outcome {
         let shared = Shared::new();
-        *shared.queue.lock().unwrap() = vec!["stream:1".into(), "stream:2".into()];
+        *shared.queue.lock().unwrap_or_else(|e| e.into_inner()) =
+            vec!["stream:1".into(), "stream:2".into()];
         let (tx, rx) = mpsc::channel();
         let mut page = Fake {
             tx: Some(tx.clone()),
@@ -481,13 +482,26 @@ mod tests {
     #[test]
     fn a_track_starts_where_it_was_parked_and_reports_the_shared_mixer() {
         let done = turn(|shared, page| {
-            *shared.pending_seek.lock().unwrap() = Some((0, 42_000));
+            *shared
+                .pending_seek
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((0, 42_000));
             page.script = vec![(5, Cmd::Stop)];
         });
         assert!(done.flow == Ok(Some(Flow::Stopped)));
         assert_eq!(done.log, ["open 1 42000"]);
-        assert_eq!(*done.shared.verdict.lock().unwrap(), "SHARED");
-        assert_eq!(*done.shared.sink.lock().unwrap(), "default");
+        assert_eq!(
+            *done
+                .shared
+                .verdict
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            "SHARED"
+        );
+        assert_eq!(
+            *done.shared.sink.lock().unwrap_or_else(|e| e.into_inner()),
+            "default"
+        );
         assert_eq!(done.shared.dur_ms.load(Ordering::SeqCst), 200_000);
         assert!(done.shared.audible_pos_ms() >= 42_000);
         assert_eq!(done.shared.play_seq.load(Ordering::SeqCst), 1);
@@ -506,8 +520,15 @@ mod tests {
         });
         assert!(done.flow == Ok(Some(Flow::Reload)));
         assert_eq!(done.log, ["open 1 0", "pause", "resume", "seek 90000"]);
-        assert_eq!(*done.shared.idx.lock().unwrap(), 1, "Next moved the cursor");
-        assert_eq!(*done.shared.device.lock().unwrap(), "default");
+        assert_eq!(
+            *done.shared.idx.lock().unwrap_or_else(|e| e.into_inner()),
+            1,
+            "Next moved the cursor"
+        );
+        assert_eq!(
+            *done.shared.device.lock().unwrap_or_else(|e| e.into_inner()),
+            "default"
+        );
     }
 
     #[test]
@@ -547,6 +568,13 @@ mod tests {
             page.ends_at = Some(4);
         });
         assert!(done.flow == Ok(Some(Flow::Ended)));
-        assert_eq!(*done.shared.verdict.lock().unwrap(), "DSP");
+        assert_eq!(
+            *done
+                .shared
+                .verdict
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            "DSP"
+        );
     }
 }

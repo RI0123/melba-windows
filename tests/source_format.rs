@@ -1,4 +1,5 @@
 //! Source declarations must describe the codec, not MP4 sample-entry placeholders.
+
 use std::io::Cursor;
 use std::sync::atomic::AtomicU64;
 

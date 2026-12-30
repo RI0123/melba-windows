@@ -361,7 +361,11 @@ mod tests {
     #[test]
     fn properties_carry_the_metadata_a_frontend_reads() {
         let (control, _rx) = control();
-        *control.shared.queue.lock().unwrap() = vec![r"C:\Music\a b.flac".into()];
+        *control
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = vec![r"C:\Music\a b.flac".into()];
         let set = |property: &str, value: Value| {
             control.answer(Request::Set {
                 property: property.into(),

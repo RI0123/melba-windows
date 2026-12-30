@@ -88,7 +88,7 @@
     },
     {
       "path": "tests/source_format.rs",
-      "sha256": "88ba55730204d8a44b229e7f8738839e0411b4a381ee426e4960401fc6f766a5"
+      "sha256": "db07cd8d02e3932f7062d63a5499bda55c7ed13b7d824579ce31c0e6bbc88eef"
     },
     {
       "path": "research/2026-10-15-auth-path-jadx-scan.md",

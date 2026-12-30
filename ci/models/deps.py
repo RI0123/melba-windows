@@ -10,6 +10,7 @@ graph = d.ModuleGraph(
         "pipewire", "playlist_cache",
         "library",
         "audio", "auth", "config", "diag", "frontend",
+        "os", "remote", "webview",
     ],
     depends=[
         ("main", "audio"),
@@ -57,14 +58,24 @@ graph = d.ModuleGraph(
         ("musickit", "diag"),
         ("auth_webview", "diag"),
         ("main", "diag"),
+        # platform helpers and the Windows-only player page and pipe client
+        ("main", "os"),
+        ("main", "remote"),
+        ("main", "webview"),
+        ("auth", "os"),
+        ("auth_webview", "webview"),
+        ("player", "webview"),
+        ("webview", "auth"),
+        ("webview", "config"),
+        ("webview", "os"),
     ],
     roots=["main", "melba_shot"],
     layers=[
         ["main", "melba_shot"],                            # binaries / entry points
         ["player", "stream", "musickit", "wrapper",
-         "auth_gui", "auth_webview"],                      # services
+         "auth_gui", "auth_webview", "webview"],           # services
         ["library"],                                       # contract layer
         ["auth"],                                          # token store: needs config paths only
-        ["audio", "config", "diag", "frontend"],           # leaves: depend on nothing
+        ["audio", "config", "diag", "frontend", "os", "remote"], # leaves: depend on nothing
     ],
 )
