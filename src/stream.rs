@@ -51,7 +51,15 @@ pub fn stream_parts(s: &str) -> Option<(String, String)> {
     Some((cc, id))
 }
 
+/// Windows plays subscription tracks through Apple's own web player, so the
+/// daemon never loads a CDM there.
+#[cfg(windows)]
+pub fn cdm_so() -> Option<PathBuf> {
+    None
+}
+
 /// Locate a Widevine CDM shared object from an installed browser.
+#[cfg(not(windows))]
 pub fn cdm_so() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let mut cands = Vec::new();

@@ -2791,6 +2791,7 @@ dependencies = [
  "log",
  "melba-auth",
  "melba-core",
+ "melba-ipc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -2826,6 +2827,15 @@ dependencies = [
 [[package]]
 name = "melba-core"
 version = "0.1.0"
+
+[[package]]
+name = "melba-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "memchr"

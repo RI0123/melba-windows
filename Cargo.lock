@@ -1883,6 +1883,22 @@ name = "melba-core"
 version = "0.1.0"
 
 [[package]]
+name = "melba-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "melba-wasapi"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "melbad"
 version = "0.5.3"
 dependencies = [
@@ -1898,6 +1914,8 @@ dependencies = [
  "melba-auth",
  "melba-cdm",
  "melba-core",
+ "melba-ipc",
+ "melba-wasapi",
  "nix",
  "plist",
  "roxmltree",
@@ -1909,6 +1927,7 @@ dependencies = [
  "symphonia",
  "tao",
  "ureq",
+ "windows-sys 0.61.2",
  "wry",
 ]
 

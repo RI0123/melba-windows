@@ -629,7 +629,7 @@ pub struct Backend {
     sent_api: std::sync::Mutex<Vec<ApiRequest>>,
     #[cfg(test)]
     queued_tracks: std::sync::Mutex<Vec<String>>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     player_commands: std::sync::Mutex<Vec<PlayerCommand>>,
     #[cfg(test)]
     #[cfg(test)]
@@ -661,7 +661,7 @@ impl Backend {
         });
         let art = ArtLoader::new(http.clone(), runtime.handle().clone(), dirs.art_cache_dir());
         // The daemon must resolve the same directories as this app.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let daemon_dirs = crate::daemon_worker::DaemonDirs {
             config: dirs.config.clone(),
             state: dirs.state.clone(),
@@ -672,7 +672,7 @@ impl Backend {
             .name("melba-backend".to_string())
             .spawn(move || {
                 runtime.block_on(async move {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     crate::daemon_worker::DaemonWorker::new_with_bus(
                         event_tx,
                         waker,
@@ -685,7 +685,7 @@ impl Backend {
                     // they must never start, stop, poll, or drive the user's daemon.
                     .run(command_rx, restore_sign_in, restore_sign_in)
                     .await;
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", windows)))]
                     let _ = (event_tx, waker, command_rx, worker_epoch, restore_sign_in);
                 });
                 // Give the worker's own threads a moment to release the audio device.
@@ -716,7 +716,7 @@ impl Backend {
             sent_api: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             queued_tracks: std::sync::Mutex::new(Vec::new()),
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(target_os = "linux", windows)))]
             player_commands: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             #[cfg(test)]
@@ -741,7 +741,7 @@ impl Backend {
 
     pub fn send(&self, command: Command) {
         use std::sync::atomic::Ordering;
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(target_os = "linux", windows)))]
         if let Command::Player(player) = &command {
             self.player_commands.lock().unwrap().push(player.clone());
         }
@@ -909,7 +909,7 @@ impl Backend {
         std::mem::take(&mut *self.queued_tracks.lock().unwrap())
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn take_player_loads(&self) -> Vec<crate::player::LoadSpec> {
         self.take_player_commands()
             .into_iter()
@@ -920,7 +920,7 @@ impl Backend {
             .collect()
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn take_player_commands(&self) -> Vec<PlayerCommand> {
         std::mem::take(&mut *self.player_commands.lock().unwrap())
     }

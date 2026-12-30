@@ -91,7 +91,7 @@ pub fn updater_in(
 /// from one signed archive and restores both when the new GUI fails to start.
 /// Older releases lacked that companion; the preflight is kept as a named
 /// hook for callers but no longer compares a still-old daemon first.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn require_matching_daemon_version(_version: &str) -> anyhow::Result<()> {
     Ok(())
 }

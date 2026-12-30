@@ -2428,6 +2428,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "no wrapper on Windows; Winsock shutdown does not wake a receive"
+    )]
     fn cancelling_a_wrapper_read_does_not_wait_for_its_reply() {
         use std::{io::Read, sync::mpsc, time::Duration};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

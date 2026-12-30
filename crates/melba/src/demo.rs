@@ -2600,6 +2600,12 @@ mod tests {
     #[test]
     fn settings_search_filters_rows_clearing_and_empty_state() {
         use egui::accesskit::{Action as AccessibleAction, Role};
+        // A row this system has, and a word only it contains.
+        let (word, row) = if cfg!(windows) {
+            ("title bar", "Custom title bar")
+        } else {
+            ("autoscroll", "Middle-click autoscroll")
+        };
         let (ctx, mut app) = accessible_app("settings-search");
         app.open(Page::Settings);
         accessible_frame(&ctx, &mut app, vec![]);
@@ -2611,9 +2617,9 @@ mod tests {
             &mut app,
             vec![accessible_action(field, AccessibleAction::Focus, None)],
         );
-        let tree = accessible_frame(&ctx, &mut app, vec![egui::Event::Text("autoscroll".into())]);
-        assert_eq!(settings_filter(&ctx), "autoscroll");
-        accessible_node(&tree, "Middle-click autoscroll", Role::CheckBox);
+        let tree = accessible_frame(&ctx, &mut app, vec![egui::Event::Text(word.into())]);
+        assert_eq!(settings_filter(&ctx), word);
+        accessible_node(&tree, row, Role::CheckBox);
         assert!(
             !tree
                 .nodes
@@ -2746,6 +2752,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn stream_quality_choices_form_a_balanced_narrow_grid() {
         let (ctx, mut app) = accessible_app("settings-quality-grid");
@@ -2862,9 +2869,9 @@ mod tests {
         let text = settings_text(&ctx, &mut app, "Custom title bar");
         assert_eq!(
             text.iter().any(|text| text == "Custom title bar"),
-            cfg!(target_os = "linux")
+            cfg!(any(target_os = "linux", windows))
         );
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", windows)) {
             assert!(text.iter().any(|text| text.starts_with("No settings for")));
         }
         app.demo_windows_controls = true;

@@ -16,6 +16,7 @@ use std::sync::{Mutex, OnceLock};
 #[allow(non_camel_case_types)]
 type MelbaCdm = c_void;
 
+#[cfg(not(windows))]
 extern "C" {
     fn melba_cdm_create(so_path: *const i8, storage_dir: *const i8) -> *mut MelbaCdm;
     fn melba_cdm_init(h: *mut MelbaCdm, timeout_ms: c_int) -> c_int;
@@ -52,6 +53,44 @@ extern "C" {
     ) -> c_int;
     fn melba_cdm_destroy(h: *mut MelbaCdm);
 }
+
+/// Windows has no CDM host: `validate_cdm_path` refuses every path before a
+/// session exists, and creation fails if that check were ever loosened. The
+/// remaining calls need a session, so they are unreachable.
+#[cfg(windows)]
+mod absent {
+    use super::{c_int, MelbaCdm};
+
+    pub unsafe fn melba_cdm_create(_: *const i8, _: *const i8) -> *mut MelbaCdm {
+        std::ptr::null_mut()
+    }
+
+    macro_rules! absent {
+        ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {$(
+            #[allow(clippy::too_many_arguments)]
+            pub unsafe fn $name($(_: $arg),*) $(-> $ret)? {
+                unreachable!("no CDM session can exist on Windows")
+            }
+        )*};
+    }
+
+    absent! {
+        melba_cdm_init(*mut MelbaCdm, c_int) -> c_int;
+        melba_cdm_set_certificate(*mut MelbaCdm, *const u8, u32) -> c_int;
+        melba_cdm_request(*mut MelbaCdm, *const u8, u32) -> c_int;
+        melba_cdm_next_message(*mut MelbaCdm, *mut u8, u32, *mut c_int, c_int) -> c_int;
+        melba_cdm_next_message_of_type(*mut MelbaCdm, c_int, *mut u8, u32, c_int) -> c_int;
+        melba_cdm_update(*mut MelbaCdm, *const u8, u32) -> c_int;
+        melba_cdm_has_usable_key(*mut MelbaCdm) -> c_int;
+        melba_cdm_set_kid(*mut MelbaCdm, *const u8, u32);
+        melba_cdm_decrypt(
+            *mut MelbaCdm, u32, *const u8, u32, *const u32, u32, *const u8, u32, *mut u8, u32
+        ) -> c_int;
+        melba_cdm_destroy(*mut MelbaCdm);
+    }
+}
+#[cfg(windows)]
+use absent::*;
 
 #[derive(Debug)]
 pub enum Error {
@@ -855,7 +894,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod cdm_path_tests {
     use super::validate_cdm_path;
     use std::os::unix::fs::PermissionsExt;

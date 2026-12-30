@@ -3,3 +3,5 @@
 # Cast root certificates and test chain must not have line endings normalized.
 crates/melba/assets/cast/** binary
 crates/melba/src/testdata/cast/** binary
+# A browser database is compared byte for byte, its text files included.
+fixtures/auth/chromium-localstorage/** binary

@@ -16,8 +16,27 @@ pub struct AppDirs {
 }
 
 impl AppDirs {
+    #[cfg(not(windows))]
     pub fn discover() -> Self {
         Self::for_name("melba")
+    }
+
+    /// The daemon resolves these for itself, from the same function.
+    #[cfg(windows)]
+    pub fn discover() -> Self {
+        let base = |var, under| melba_core::try_xdg_melba_path(var, under, "");
+        match (
+            base("XDG_CONFIG_HOME", ".config"),
+            base("XDG_STATE_HOME", ".local/state"),
+            base("XDG_CACHE_HOME", ".cache"),
+        ) {
+            (Some(config), Some(state), Some(cache)) => Self {
+                config: config.components().collect(),
+                state: state.components().collect(),
+                cache: cache.components().collect(),
+            },
+            _ => Self::for_name("melba"),
+        }
     }
 
     fn for_name(name: &str) -> Self {

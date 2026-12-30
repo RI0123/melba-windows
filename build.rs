@@ -1,4 +1,9 @@
 fn main() {
+    // Both helpers belong to the Linux wrapper service, which has no Windows
+    // counterpart: Apple Music plays through WebView2 there.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        return;
+    }
     println!("cargo:rerun-if-changed=packaging/wrapper-auth.c");
     println!("cargo:rerun-if-changed=packaging/process-supervisor.c");
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));

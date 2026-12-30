@@ -135,7 +135,7 @@ fn config_dir() -> Option<PathBuf> {
     xdg_dir("XDG_CONFIG_HOME", ".config").map(|p| p.join("melba"))
 }
 
-/// `env` XDG base dir or `$HOME/<under_home>` — `None` when neither is set.
+/// `env` XDG base dir or the system's own place for it (`$HOME/<under_home>`) — `None` when neither is set.
 /// Every module resolves user dirs through this one leaf helper: a homeless
 /// process gets a clean "no HOME" failure or a skipped cache instead of a
 /// panic, or worse, a `.config` written relative to whatever cwd it ran in.
@@ -158,7 +158,7 @@ pub fn xdg_dir(env: &str, under_home: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return Some(test_root().join(env));
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(under_home))
+    melba_core::default_base(env, under_home)
 }
 
 /// The temporary root a test's XDG directories resolve under.
@@ -212,6 +212,7 @@ pub fn set_wrapper(url: Option<&str>) -> Result<(), String> {
 }
 
 /// Output device override: `auto`, `default` (OS mixer) or `hw:X,Y`.
+/// On Windows a device is `hw:` and its endpoint id, `{0.0.0.00000000}.{guid}`.
 /// Unknown values are ignored rather than trusted as a device path.
 pub fn valid_audio_device(value: &str) -> bool {
     let v = value.trim();
@@ -221,6 +222,9 @@ pub fn valid_audio_device(value: &str) -> bool {
     let Some(rest) = v.strip_prefix("hw:") else {
         return false;
     };
+    if cfg!(windows) {
+        return valid_endpoint_id(rest);
+    }
     let Some((card, dev)) = rest.split_once(',') else {
         return false;
     };
@@ -228,6 +232,15 @@ pub fn valid_audio_device(value: &str) -> bool {
         && !dev.is_empty()
         && card.bytes().all(|b| b.is_ascii_digit())
         && dev.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_endpoint_id(id: &str) -> bool {
+    (id.len() <= 128)
+        && id.starts_with('{')
+        && id.ends_with('}')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b'{' | b'}' | b'.' | b'-'))
 }
 
 /// The configured quality preference.
@@ -251,7 +264,12 @@ pub fn audio_device() -> Option<String> {
 
 pub fn set_audio_device(value: &str) -> Result<(), String> {
     if !valid_audio_device(value) {
-        return Err("audio_device must be auto, default, or hw:X,Y".into());
+        return Err(if cfg!(windows) {
+            "audio_device must be auto, default, or a device from `melbad probe`"
+        } else {
+            "audio_device must be auto, default, or hw:X,Y"
+        }
+        .into());
     }
     let mut cfg = config();
     cfg.audio_device = Some(value.trim().to_string());
@@ -261,6 +279,11 @@ pub fn set_audio_device(value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    const DEVICE: &str = "hw:3,3";
+    #[cfg(windows)]
+    const DEVICE: &str = "hw:{0.0.0.00000000}.{5b0c9e6e-4a0f-4f0b-9d55-0c2f6c1a7e11}";
 
     /// The user's real state must be unreachable from a test process when
     /// the XDG variable is unset. The fallback cannot be observed apart from
@@ -272,10 +295,8 @@ mod tests {
     /// instead of assuming it.
     #[test]
     fn tests_never_resolve_a_user_directory_by_default() {
-        let home = std::env::var("HOME")
-            .ok()
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        let live = melba_core::default_base("XDG_STATE_HOME", ".local/state")
+            .unwrap_or_else(|| "/nonexistent".into());
         let configured = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute());
@@ -285,12 +306,12 @@ mod tests {
             None => {
                 assert!(resolved.starts_with(std::env::temp_dir()), "{resolved:?}");
                 assert!(
-                    !resolved.starts_with(&home),
-                    "a test reached $HOME: {resolved:?}"
+                    !resolved.starts_with(&live),
+                    "a test reached live state: {resolved:?}"
                 );
                 let queue = crate::player::queue_state_path().expect("a queue path");
                 assert!(queue.starts_with(std::env::temp_dir()), "{queue:?}");
-                assert!(!queue.starts_with(&home), "{queue:?}");
+                assert!(!queue.starts_with(&live), "{queue:?}");
             }
         }
     }
@@ -339,13 +360,13 @@ mod tests {
     fn the_known_keys_are_typed() {
         let cfg = Config::parse(
             br#"{"wrapper_url":"tcp://127.0.0.1:10020","wrapper_allow_remote":true,
-                 "audio_device":"hw:0,0","cdm_path":"/opt/cdm/libwidevinecdm.so",
+                 "audio_device":"default","cdm_path":"/opt/cdm/libwidevinecdm.so",
                  "wrapper_mode":"managed","unknown_key":7}"#,
         )
         .expect("parses");
         assert_eq!(cfg.wrapper_url.as_deref(), Some("tcp://127.0.0.1:10020"));
         assert!(cfg.allows_remote_wrapper());
-        assert_eq!(cfg.audio_device(), Some("hw:0,0".to_string()));
+        assert_eq!(cfg.audio_device(), Some("default".to_string()));
         assert_eq!(cfg.cdm_path.as_deref(), Some("/opt/cdm/libwidevinecdm.so"));
         assert_eq!(cfg.wrapper_mode, Some(WrapperMode::Managed));
         assert_eq!(cfg.extra["unknown_key"], 7);
@@ -421,10 +442,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("melba")).unwrap();
         std::fs::write(dir.join("melba/config.json"), b"{ not json").unwrap();
         assert_eq!(config().wrapper_url, None);
-        set_audio_device("hw:0,0").unwrap();
+        set_audio_device(DEVICE).unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("melba/config.json")).unwrap()).unwrap();
-        assert_eq!(saved["audio_device"], "hw:0,0");
+        assert_eq!(saved["audio_device"], DEVICE);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -448,11 +469,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("melbacfg-audio-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &dir);
         assert_eq!(audio_device(), None);
-        set_audio_device("hw:3,3").unwrap();
-        assert_eq!(audio_device().as_deref(), Some("hw:3,3"));
+        set_audio_device(DEVICE).unwrap();
+        assert_eq!(audio_device().as_deref(), Some(DEVICE));
         assert!(set_audio_device("default").is_ok());
         assert_eq!(audio_device().as_deref(), Some("default"));
-        for bad in ["hw:x,3", "hw:3", "file:///x", "hw:3,3,4"] {
+        for bad in ["hw:x,3", "hw:3", "file:///x", "hw:3,3,4", "hw:{..\\}"] {
             assert!(set_audio_device(bad).is_err(), "{bad}");
         }
         // An invalid file value is ignored, not returned as a device.

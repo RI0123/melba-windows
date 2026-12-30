@@ -3,6 +3,8 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+const MELBA: &str = if cfg!(windows) { "melba.exe" } else { "melba" };
+
 pub fn is_link(uri: &str) -> bool {
     uri.split_once(':').is_some_and(|(scheme, _)| {
         matches!(
@@ -22,9 +24,9 @@ pub fn is_link(uri: &str) -> bool {
 
 fn command(executable: Option<std::path::PathBuf>, link: Option<&str>) -> Command {
     let program = executable
-        .and_then(|p| p.parent().map(|p| p.join("melba")))
+        .and_then(|p| p.parent().map(|p| p.join(MELBA)))
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| "melba".into());
+        .unwrap_or_else(|| MELBA.into());
     let mut command = Command::new(program);
     match link {
         Some(uri) => {

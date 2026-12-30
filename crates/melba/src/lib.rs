@@ -8,9 +8,9 @@ pub mod appearance;
 pub mod autoscroll;
 pub mod backend;
 pub mod bidi;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod daemon_sign_in;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod daemon_worker;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
@@ -36,6 +36,8 @@ pub mod motion;
 pub mod notch;
 pub mod opener;
 pub mod paths;
+#[cfg(windows)]
+mod pipe_bus;
 pub mod player;
 pub mod playlist_cache;
 pub mod playlist_cover;

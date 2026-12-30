@@ -1,9 +1,13 @@
 //! Protocol tests use private buses, homes and a bounded loopback feed. No
 //! desktop input, real account, service-manager commands or audio device.
 use super::*;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 fn private_case(name: &str) -> bool {
     if std::env::var("MELBA_DESKTOP_CASE").as_deref() == Ok(name) {
         assert_ne!(
@@ -73,6 +77,7 @@ fn cache_worker(events: Sender<Event>, root: &std::path::Path) -> DaemonWorker {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn worker(events: Sender<Event>) -> DaemonWorker {
     DaemonWorker::new(
         events,
@@ -83,6 +88,7 @@ fn worker(events: Sender<Event>) -> DaemonWorker {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn fake_daemon() {
     use dbus::channel::{MatchingReceiver, Sender as _};
     let connection = Connection::new_session().unwrap();
@@ -189,7 +195,9 @@ fn fake_daemon() {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct OwnedChild(std::process::Child);
+#[cfg(target_os = "linux")]
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -197,6 +205,7 @@ impl Drop for OwnedChild {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn start_fixture(probe: &DaemonWorker) -> OwnedChild {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", "daemon_worker::desktop_tests::desktop_shutdown_stops_its_daemon_but_an_isolated_client_does_not", "--nocapture"])
@@ -209,6 +218,7 @@ fn start_fixture(probe: &DaemonWorker) -> OwnedChild {
     )
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn daemon_plan_crosses_mpris_and_queue_projection_without_rerolling() {
     const NAME: &str = "daemon_worker::desktop_tests::daemon_plan_crosses_mpris_and_queue_projection_without_rerolling";
@@ -275,6 +285,7 @@ fn daemon_plan_crosses_mpris_and_queue_projection_without_rerolling() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn audio_outputs_and_selection_cross_the_worker_api() {
     const NAME: &str =
@@ -312,6 +323,7 @@ fn audio_outputs_and_selection_cross_the_worker_api() {
     assert!(saved, "selection must reach the daemon");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn shutdown_retries_a_busy_existing_daemon() {
     if !private_case("daemon_worker::desktop_tests::shutdown_retries_a_busy_existing_daemon") {
@@ -346,6 +358,7 @@ fn shutdown_retries_a_busy_existing_daemon() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn desktop_shutdown_stops_its_daemon_but_an_isolated_client_does_not() {
     const NAME: &str = "daemon_worker::desktop_tests::desktop_shutdown_stops_its_daemon_but_an_isolated_client_does_not";
@@ -399,6 +412,7 @@ fn desktop_shutdown_stops_its_daemon_but_an_isolated_client_does_not() {
     runtime.shutdown_timeout(Duration::from_millis(200));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn desktop_shutdown_keeps_daemon_alive_while_another_frontend_holds_lease() {
     const NAME: &str = "daemon_worker::desktop_tests::desktop_shutdown_keeps_daemon_alive_while_another_frontend_holds_lease";
@@ -452,12 +466,14 @@ fn desktop_shutdown_keeps_daemon_alive_while_another_frontend_holds_lease() {
     runtime.shutdown_timeout(Duration::from_millis(200));
 }
 
+#[cfg(target_os = "linux")]
 struct Feed {
     source: crate::updates::Source,
     requests: Arc<std::sync::Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+#[cfg(target_os = "linux")]
 impl Feed {
     fn new() -> Self {
         use std::io::{Read, Write};
@@ -501,6 +517,7 @@ impl Feed {
         }
     }
 }
+#[cfg(target_os = "linux")]
 impl Drop for Feed {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -510,6 +527,7 @@ impl Drop for Feed {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn updater_commands_report_real_results_instead_of_a_no_update_stub() {
     const NAME: &str = "daemon_worker::desktop_tests::updater_commands_report_real_results_instead_of_a_no_update_stub";
@@ -771,6 +789,7 @@ fn the_playlist_cache_keeps_its_own_account_and_snapshot() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn stopped_metadata_without_url_clears_track_and_load_errors_classify_accurately() {
     const NAME: &str = "daemon_worker::desktop_tests::stopped_metadata_without_url_clears_track_and_load_errors_classify_accurately";
@@ -899,6 +918,7 @@ fn stopped_metadata_without_url_clears_track_and_load_errors_classify_accurately
     server.join().unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn isolated_backend_does_not_touch_session_dbus_daemon() {
     const NAME: &str =

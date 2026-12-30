@@ -1,6 +1,8 @@
 //! `wrapper login` must not take the Apple ID password as an argument, and
 //! must not spawn the wrapper (which would put `-L user:pass` on argv)
 //! when argv-scrub.so is missing.
+// The managed wrapper is Linux software.
+#![cfg(not(windows))]
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;

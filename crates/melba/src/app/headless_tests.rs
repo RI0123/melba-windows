@@ -30,6 +30,13 @@ fn isolated() -> bool {
 
 fn run_isolated(test: &str) -> bool {
     if std::env::var(CHILD).as_deref() == Ok(test) {
+        // What `timeout` does for the child on Linux.
+        #[cfg(windows)]
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            eprintln!("the isolated child ran out of time");
+            std::process::exit(124);
+        });
         return false;
     }
     let root = Scratch(std::env::temp_dir().join(format!(
@@ -39,13 +46,24 @@ fn run_isolated(test: &str) -> bool {
     for part in ["config", "data", "cache", "state", "run", "tmp"] {
         std::fs::create_dir_all(root.0.join(part)).unwrap();
     }
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     for directory in [&root.0, &root.0.join("run")] {
+        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let output = std::process::Command::new("timeout")
+    let executable = std::env::current_exe().unwrap();
+    #[cfg(unix)]
+    let mut command = std::process::Command::new("timeout");
+    #[cfg(unix)]
+    command
         .args(["30s", "dbus-run-session", "--"])
-        .arg(std::env::current_exe().unwrap())
+        .arg(executable);
+    // The daemon's pipe is what the private bus is on Linux.
+    #[cfg(windows)]
+    let mut command = std::process::Command::new(executable);
+    #[cfg(windows)]
+    command.env("MELBA_IPC_SERVICE", root.0.file_name().unwrap());
+    let output = command
         .args(["--exact", test, "--nocapture", "--color", "never"])
         .env(CHILD, test)
         .env("HOME", &root.0)
@@ -55,6 +73,7 @@ fn run_isolated(test: &str) -> bool {
         .env("XDG_STATE_HOME", root.0.join("state"))
         .env("XDG_RUNTIME_DIR", root.0.join("run"))
         .env("TMPDIR", root.0.join("tmp"))
+        .env("TMP", root.0.join("tmp"))
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             format!("unix:path={}/no-system-bus", root.0.display()),

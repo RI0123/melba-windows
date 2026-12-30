@@ -6,6 +6,7 @@ const COMMAND: &str = env!("CARGO_BIN_EXE_melba");
 struct Scratch(PathBuf);
 
 impl Scratch {
+    #[cfg(target_os = "linux")]
     /// Every XDG variable, so a binary started here cannot reach the user's
     /// real files. The app hands its own directories to the daemon it starts,
     /// so isolating the app isolates that daemon too.

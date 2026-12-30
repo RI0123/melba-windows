@@ -1,5 +1,4 @@
 //! Source declarations must describe the codec, not MP4 sample-entry placeholders.
-
 use std::io::Cursor;
 use std::sync::atomic::AtomicU64;
 
@@ -208,6 +207,20 @@ fn invalid_alac_configuration_is_not_guessed_from_generic_fields() {
     }
 }
 
+/// The same writer, against the simulated WASAPI device.
+#[cfg(windows)]
+#[test]
+fn the_wasapi_writer_accepts_decoded_24_bit_audio() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/96k-24bit.m4a");
+    let probed = audio::open_source(path).expect("24-bit ALAC fixture");
+    let (pcm, granted) = audio::open_exact("null", &probed.src).expect("simulated device");
+    assert_eq!((granted.rate, granted.msbits), (96_000, 24));
+    let xruns = AtomicU64::new(0);
+    let written = audio::play_into(&pcm, &granted, probed, Some(4096), &xruns).unwrap();
+    assert!(written > 0);
+}
+
+#[cfg(not(windows))]
 #[test]
 fn s24_le_alsa_writer_accepts_decoded_24_bit_audio() {
     use alsa::pcm::{Access, Format, HwParams, PCM};

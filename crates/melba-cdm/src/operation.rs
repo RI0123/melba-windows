@@ -155,7 +155,11 @@ mod tests {
         static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
         AGENT.get_or_init(|| ureq::Agent::config_builder().proxy(None).build().into())
     }
+    // Winsock does not wake a blocked receive when the socket is shut down. A
+    // server that has gone silent therefore holds a load until its HTTP timeout
+    // (30 s); one that answers or hangs up releases it at once.
     #[test]
+    #[cfg_attr(windows, ignore = "Winsock shutdown does not wake a receive")]
     fn cancellation_interrupts_real_headers_and_body_without_releasing_the_server() {
         for body in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -19,6 +19,8 @@
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use crate::pipe_bus as dbus;
 use dbus::arg::RefArg;
 use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
@@ -306,7 +308,34 @@ fn daemon_command(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // melbad is a console program; the app must not open a console for it.
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     command
+}
+
+/// Keep this process's memory out of crash dumps. `false` when that failed.
+#[cfg(not(windows))]
+fn hide_memory() -> bool {
+    unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) == 0
+    }
+}
+
+/// Windows sign-in happens in Apple's own page and never sends a prompt. One
+/// that came anyway must not collect a password here.
+#[cfg(windows)]
+fn hide_memory() -> bool {
+    false
 }
 
 fn sign_in_command(
@@ -1313,16 +1342,7 @@ impl DaemonWorker {
             melba_auth::Event::Prompt { prompt } => {
                 // Native forms are transient, including in the GUI process.
                 // Do not let a later crash dump preserve their input buffers.
-                if unsafe {
-                    libc::prctl(
-                        libc::PR_SET_DUMPABLE,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                    )
-                } != 0
-                {
+                if !hide_memory() {
                     if let Some(job) = self.sign_in.take() {
                         job.cancel();
                     }
@@ -3198,9 +3218,11 @@ fn model_uri(uri: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::sign_in_command;
     use super::{
         LocalAccount, account_table, daemon_uri, merge_profile, model_uri, profile_table,
-        profile_user, sign_in_command,
+        profile_user,
     };
     use crate::api::models::Image;
 
@@ -3580,6 +3602,7 @@ mod tests {
         assert!(profile_table(&serde_json::json!({})).images.is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolved_context_keeps_the_selected_track_and_rejects_stale_loads() {
         const CHILD: &str = "MELBA_CONTEXT_PRIVATE_BUS";
@@ -3963,6 +3986,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sign_in_uses_coinstalled_daemon_before_path_and_keeps_path_fallback() {
         use std::os::unix::fs::PermissionsExt;
@@ -4184,3 +4208,7 @@ mod tests {
 #[cfg(test)]
 #[path = "daemon_worker/desktop_tests.rs"]
 mod desktop_tests;
+
+#[cfg(all(test, windows))]
+#[path = "daemon_worker/windows_tests.rs"]
+mod windows_tests;

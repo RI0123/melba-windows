@@ -3,7 +3,9 @@
 //! and `melbad probe`.
 
 use melbad::audio::{self, open_auto, open_exact, Granted, OpenError, SourceFormat};
-use melbad::{auth, library, musickit, player, stream};
+#[cfg(not(windows))]
+use melbad::stream;
+use melbad::{auth, library, musickit, player};
 
 const BOOKMARKLET: &str = "javascript:(()=>{try{var t=MusicKit.getInstance().musicUserToken;if(!t)throw 0;prompt('Copy this token for `melbad auth set`:',t)}catch(e){alert('Sign in to Apple Music first, then click this again.')}})()";
 use clap::{Parser, Subcommand};
@@ -426,25 +428,29 @@ enum AuthOp {
     },
 }
 
-fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
-    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
-    use dbus::blocking::Connection;
-    use std::time::Duration;
+/// A command-line argument as the daemon's queue names it.
+fn playable_uri(arg: &str) -> Result<String, String> {
+    if ["file://", "preview:", "stream:"]
+        .iter()
+        .any(|scheme| arg.starts_with(scheme))
+    {
+        return Ok(arg.to_string());
+    }
+    let path = melba_core::canonicalize(arg).map_err(|e| e.to_string())?;
+    Ok(if cfg!(windows) {
+        melba_core::track_uri(&path.to_string_lossy())
+    } else {
+        format!("file://{}", path.display())
+    })
+}
+
+fn send_verb(argv: &[String]) -> Result<(), String> {
     let verb = argv.first().map(|s| s.as_str()).unwrap_or("status");
     let arg = argv.get(1).map(|s| s.as_str());
-    let conn = Connection::new_session().map_err(|e| format!("dbus: {e}"))?;
-    let proxy = conn.with_proxy(
-        "org.mpris.MediaPlayer2.melba",
-        "/org/mpris/MediaPlayer2",
-        Duration::from_secs(3),
-    );
-    let iface = "org.mpris.MediaPlayer2.Player";
+    let remote = melbad::remote::Remote::connect(std::time::Duration::from_secs(3))?;
     match verb {
         "status" => {
-            let st: String = proxy
-                .get(iface, "PlaybackStatus")
-                .map_err(|e| e.to_string())?;
-            println!("{st}");
+            println!("{}", remote.status()?);
             return Ok(());
         }
         "seek" => {
@@ -455,9 +461,7 @@ fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
             } else {
                 (a.parse::<f64>().map_err(|_| "seek arg")? * 1e6) as i64
             };
-            proxy
-                .method_call::<(), _, _, _>(iface, "Seek", (us,))
-                .map_err(|e| e.to_string())?;
+            remote.call("Seek", (us,))?;
             return Ok(());
         }
         "setpos" => {
@@ -465,20 +469,7 @@ fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
                 .ok_or("setpos needs seconds")?
                 .parse()
                 .map_err(|_| "setpos arg")?;
-            // SetPosition needs the REAL current trackid — the daemon
-            // ignores a stale object path per spec, so a fabricated one
-            // ("/org/mpris/.../Track/current") silently no-ops.
-            let meta: dbus::arg::PropMap =
-                proxy.get(iface, "Metadata").map_err(|e| e.to_string())?;
-            let tid = meta
-                .get("mpris:trackid")
-                .and_then(|v| dbus::arg::cast::<dbus::Path>(&*v.0))
-                .cloned()
-                .ok_or("no mpris:trackid in Metadata")?;
-            proxy
-                .method_call::<(), _, _, _>(iface, "SetPosition", (tid, (s * 1e6) as i64))
-                .map_err(|e| e.to_string())?;
-            return Ok(());
+            return remote.set_position((s * 1e6) as i64);
         }
         "loop" => {
             let m = match arg.unwrap_or("none") {
@@ -486,14 +477,12 @@ fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
                 "track" => "Track",
                 _ => "None",
             };
-            proxy
-                .set(iface, "LoopStatus", m)
-                .map_err(|e| e.to_string())?;
+            remote.set("LoopStatus", m)?;
             return Ok(());
         }
         "shuffle" => {
             let on = matches!(arg.unwrap_or("on"), "on" | "true" | "1");
-            proxy.set(iface, "Shuffle", on).map_err(|e| e.to_string())?;
+            remote.set("Shuffle", on)?;
             return Ok(());
         }
         "volume" | "vol" => {
@@ -501,55 +490,25 @@ fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
             let a = arg.ok_or("volume needs 0..100")?;
             let f: f64 = a.parse().map_err(|_| "volume arg")?;
             let v = if f > 1.0 { f / 100.0 } else { f }.clamp(0.0, 1.0);
-            proxy.set(iface, "Volume", v).map_err(|e| e.to_string())?;
+            remote.set("Volume", v)?;
             return Ok(());
         }
         "open" => {
             let p = arg.ok_or("open needs a path")?;
-            let uri = if p.starts_with("file://")
-                || p.starts_with("preview:")
-                || p.starts_with("stream:")
-            {
-                p.to_string()
-            } else {
-                format!(
-                    "file://{}",
-                    std::fs::canonicalize(p)
-                        .map_err(|e| e.to_string())?
-                        .display()
-                )
-            };
-            proxy
-                .method_call::<(), _, _, _>(iface, "OpenUri", (uri,))
-                .map_err(|e| e.to_string())?;
+            let uri = playable_uri(p)?;
+            remote.call("OpenUri", (uri,))?;
             return Ok(());
         }
         "enqueue" | "add" => {
             // append without disturbing the current track
             let mut uris = Vec::new();
             for p in argv.iter().skip(1) {
-                uris.push(
-                    if p.starts_with("file://")
-                        || p.starts_with("preview:")
-                        || p.starts_with("stream:")
-                    {
-                        p.to_string()
-                    } else {
-                        format!(
-                            "file://{}",
-                            std::fs::canonicalize(p)
-                                .map_err(|e| e.to_string())?
-                                .display()
-                        )
-                    },
-                );
+                uris.push(playable_uri(p)?);
             }
             if uris.is_empty() {
                 return Err("enqueue needs a path, preview:<id> or stream:<id>".into());
             }
-            proxy
-                .method_call::<(), _, _, _>(iface, "MelbaEnqueue", (uris,))
-                .map_err(|e| e.to_string())?;
+            remote.call("MelbaEnqueue", (uris,))?;
             return Ok(());
         }
         "load" => {
@@ -560,31 +519,16 @@ fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
             let uris: Vec<String> = argv
                 .iter()
                 .skip(2)
-                .map(|p| {
-                    if p.starts_with("file://")
-                        || p.starts_with("preview:")
-                        || p.starts_with("stream:")
-                    {
-                        Ok(p.clone())
-                    } else {
-                        std::fs::canonicalize(p)
-                            .map(|p| format!("file://{}", p.display()))
-                            .map_err(|e| e.to_string())
-                    }
-                })
+                .map(|p| playable_uri(p))
                 .collect::<Result<_, String>>()?;
-            proxy
-                .method_call::<(), _, _, _>(iface, "MelbaLoadQueue", (uris, index, 0u32, true))
-                .map_err(|e| e.to_string())?;
+            remote.call("MelbaLoadQueue", (uris, index, 0u32, true))?;
             return Ok(());
         }
         "device" => {
             // runtime output switch: hw:X,Y or auto; restarts the current
             // track on the newly granted sink
             let d = arg.ok_or("device needs hw:X,Y or auto")?;
-            proxy
-                .method_call::<(), _, _, _>(iface, "MelbaSetDevice", (d,))
-                .map_err(|e| e.to_string())?;
+            remote.call("MelbaSetDevice", (d,))?;
             return Ok(());
         }
         "reorder" | "move" => {
@@ -599,9 +543,7 @@ fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
                 .get(2)
                 .and_then(|s| s.parse().ok())
                 .ok_or("reorder needs <from> <to> (queue indexes)")?;
-            proxy
-                .method_call::<(), _, _, _>(iface, "MelbaQueueReorder", (from, to))
-                .map_err(|e| e.to_string())?;
+            remote.call("MelbaQueueReorder", (from, to))?;
             return Ok(());
         }
         "goto" => {
@@ -609,21 +551,15 @@ fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
                 .get(1)
                 .and_then(|s| s.parse().ok())
                 .ok_or("goto needs a queue index")?;
-            proxy
-                .method_call::<(), _, _, _>(iface, "MelbaGoTo", (i,))
-                .map_err(|e| e.to_string())?;
+            remote.call("MelbaGoTo", (i,))?;
             return Ok(());
         }
         "clear" | "clear-queue" => {
-            proxy
-                .method_call::<(), _, _, _>(iface, "MelbaQueueClear", ())
-                .map_err(|e| e.to_string())?;
+            remote.call("MelbaQueueClear", ())?;
             return Ok(());
         }
         "clear-all" => {
-            proxy
-                .method_call::<(), _, _, _>(iface, "MelbaQueueEmpty", ())
-                .map_err(|e| e.to_string())?;
+            remote.call("MelbaQueueEmpty", ())?;
             return Ok(());
         }
         _ => {}
@@ -636,15 +572,11 @@ fn send_mpris_verb(argv: &[String]) -> Result<(), String> {
         "next" => "Next",
         "prev" | "previous" => "Previous",
         "quit" => {
-            return proxy
-                .method_call::<(), _, _, _>("org.mpris.MediaPlayer2", "Quit", ())
-                .map_err(|e| e.to_string());
+            return remote.quit();
         }
         _ => return Err(format!("unknown verb {verb}")),
     };
-    proxy
-        .method_call::<(), _, _, _>(iface, method, ())
-        .map_err(|e| e.to_string())?;
+    remote.call(method, ())?;
     Ok(())
 }
 
@@ -662,8 +594,14 @@ fn main() {
             }
             println!("{:12} {:28} pick the best sink automatically", "auto", "");
             println!(
-                "{:12} {:28} OS mixer (PipeWire/Pulse) — follows system output, not bit-perfect",
-                "default", ""
+                "{:12} {:28} OS mixer ({}) — follows system output, not bit-perfect",
+                "default",
+                "",
+                if cfg!(windows) {
+                    "WASAPI shared"
+                } else {
+                    "PipeWire/Pulse"
+                }
             );
             for d in devices.iter() {
                 println!(
@@ -703,10 +641,16 @@ fn main() {
                                         shared.titles.lock().unwrap_or_else(|e| e.into_inner());
                                     for t in ts {
                                         if let Some(u) = t["playUri"].as_str() {
-                                            let raw = u.strip_prefix("file://").unwrap_or(u);
+                                            let local;
+                                            let raw = if cfg!(windows) {
+                                                local = melba_core::file_uri_path(u);
+                                                local.as_deref().unwrap_or(u)
+                                            } else {
+                                                u.strip_prefix("file://").unwrap_or(u)
+                                            };
                                             // absolute path so xesam:url / art
                                             // cache keys are stable for any cwd
-                                            let pc = std::fs::canonicalize(raw)
+                                            let pc = melba_core::canonicalize(raw)
                                                 .map(|x| x.to_string_lossy().to_string())
                                                 .unwrap_or_else(|_| raw.to_string());
                                             let p: &str = &pc;
@@ -757,7 +701,7 @@ fn main() {
                         }
                     }
                 }
-                paths.push(std::fs::canonicalize(f).unwrap_or_else(|_| f.into()));
+                paths.push(melba_core::canonicalize(f).unwrap_or_else(|_| f.into()));
             }
             // no args: resume the queue the daemon last persisted
             // (~/.local/state/melba/queue.json); explicit files always win.
@@ -783,7 +727,7 @@ fn main() {
             }
         }
         Cmd::Ctl { verb } => {
-            if let Err(e) = send_mpris_verb(&verb) {
+            if let Err(e) = send_verb(&verb) {
                 eprintln!("ctl {}: {e}", verb.join(" "));
                 std::process::exit(10);
             }
@@ -850,9 +794,7 @@ fn main() {
                         println!(
                             "Opened music.apple.com — sign in there; melba picks up the session automatically (10 min)."
                         );
-                        let _ = std::process::Command::new("xdg-open")
-                            .arg("https://music.apple.com")
-                            .spawn();
+                        melbad::os::open_in_browser("https://music.apple.com");
                         match auth::watch_browser(
                             std::time::Duration::from_secs(600),
                             musickit::validate_token,
@@ -870,9 +812,7 @@ fn main() {
                                 eprintln!(
                                     "melbad: in-app sign-in unavailable ({e}) — trying the browser watch"
                                 );
-                                let _ = std::process::Command::new("xdg-open")
-                                    .arg("https://music.apple.com")
-                                    .spawn();
+                                melbad::os::open_in_browser("https://music.apple.com");
                                 match auth::watch_browser(
                                     std::time::Duration::from_secs(600),
                                     musickit::validate_token,
@@ -953,6 +893,7 @@ fn main() {
                 "developer-token",
                 musickit::dev_token().map(|_| "ok".to_string()),
             );
+            #[cfg(not(windows))]
             rep(
                 "widevine cdm",
                 stream::cdm_so()
@@ -963,6 +904,8 @@ fn main() {
                             .into()
                     }),
             );
+            #[cfg(windows)]
+            rep("apple music player", melbad::webview::runtime());
             rep(
                 "alac wrapper",
                 if melbad::wrapper::managed() {
@@ -990,17 +933,13 @@ fn main() {
                     }
                 },
             );
-            rep(
-                "audio output",
-                if std::path::Path::new("/dev/snd").exists() {
-                    Ok("alsa present".into())
-                } else {
-                    Err("/dev/snd missing".into())
-                },
-            );
-            // Facts, not a verdict: a shared graph may pass samples through,
-            // and only this can say whether it did.
-            rep("pipewire graph", pipewire_report());
+            rep("audio output", audio_system());
+            #[cfg(not(windows))]
+            {
+                // Facts, not a verdict: a shared graph may pass samples through,
+                // and only this can say whether it did.
+                rep("pipewire graph", pipewire_report());
+            }
             if bad > 0 {
                 std::process::exit(1);
             }
@@ -1272,6 +1211,46 @@ Sign in in the GUI for AAC, or run your own service and set wrapper_url."
     }
 }
 
+#[cfg(windows)]
+fn now_json() -> Result<(), String> {
+    let remote = melbad::remote::Remote::connect(std::time::Duration::from_secs(2))?;
+    let now = remote.properties()?;
+    let meta = &now["Metadata"];
+    let artist: Vec<&str> = meta["xesam:artist"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str())
+        .collect();
+    let out = serde_json::json!({
+        "status": now["PlaybackStatus"],
+        "positionMs": now["Position"].as_i64().unwrap_or(0) / 1000,
+        "durationMs": meta["mpris:length"].as_i64().unwrap_or(0) / 1000,
+        "title": meta["xesam:title"],
+        "artist": artist.join(", "),
+        "album": meta["xesam:album"],
+        "artUrl": meta["mpris:artUrl"],
+        "uri": meta["xesam:url"],
+        "queueIndex": meta["melba:idx"],
+        "queue": meta["melba:queue"],
+        "shuffle": now["Shuffle"],
+        "loopStatus": now["LoopStatus"],
+        "sink": meta["melba:sink"],
+        "device": meta["melba:device"],
+        "verdict": meta["melba:verdict"],
+        "codec": meta["melba:codec"],
+        "sampleRate": meta["melba:sampleRate"].as_u64().unwrap_or(0),
+        "bitDepth": meta["melba:bitDepth"].as_u64().unwrap_or(0),
+        "channels": meta["melba:channels"].as_u64().unwrap_or(0),
+        "volume": now["Volume"],
+        "streamOpens": meta["melba:streamOpens"],
+        "xruns": meta["melba:xruns"],
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn now_json() -> Result<(), String> {
     use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
     use dbus::blocking::Connection;
@@ -1338,8 +1317,31 @@ fn now_json() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn audio_system() -> Result<String, String> {
+    if std::path::Path::new("/dev/snd").exists() {
+        Ok("alsa present".into())
+    } else {
+        Err("/dev/snd missing".into())
+    }
+}
+
+#[cfg(windows)]
+fn audio_system() -> Result<String, String> {
+    let devices = audio::list_devices();
+    if devices.is_empty() {
+        return Err("no playback device".into());
+    }
+    let exclusive = devices.iter().filter(|d| d.usable()).count();
+    Ok(format!(
+        "wasapi, {} device(s), {exclusive} usable exclusively",
+        devices.len()
+    ))
+}
+
 /// What the session graph says about this daemon's stream, or why nothing can
 /// be said. Never changes a playback verdict.
+#[cfg(not(windows))]
 fn pipewire_report() -> Result<String, String> {
     let dump = std::process::Command::new("pw-dump")
         .output()

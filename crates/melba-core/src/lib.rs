@@ -75,9 +75,11 @@ pub fn track_uri(orig: &str) -> String {
         orig.to_string()
     } else {
         let mut u = String::from("file://");
+        #[cfg(windows)]
+        let orig = &windows_path::to_uri_path(orig);
         for b in orig.as_bytes() {
             match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'~' => {
+                b if is_uri_path_byte(*b) => {
                     u.push(*b as char);
                 }
                 _ => {
@@ -86,6 +88,98 @@ pub fn track_uri(orig: &str) -> String {
             }
         }
         u
+    }
+}
+
+fn is_uri_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~')
+        || (cfg!(windows) && b == b':')
+}
+
+/// The local path a `file://` URI names, or `None` for any other scheme.
+/// The inverse of [`track_uri`]; on Windows `file:///C:/a%20b.flac` is
+/// `C:\a b.flac`.
+pub fn file_uri_path(uri: &str) -> Option<String> {
+    let path = percent_decode(uri.strip_prefix("file://")?);
+    #[cfg(windows)]
+    let path = windows_path::from_uri_path(&path);
+    Some(path)
+}
+
+/// `%XX` escapes to bytes; anything malformed is kept as written.
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(high), Some(low)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// `std::fs::canonicalize`, without the `\\?\` prefix Windows adds. That form
+/// is not what a person typed, is not what a URI holds, and would give one file
+/// two cache keys.
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    let path = windows_path::plain(path);
+    Ok(path)
+}
+
+/// Between Windows paths and the path part of a `file://` URI.
+#[cfg(windows)]
+mod windows_path {
+    use std::path::PathBuf;
+
+    pub fn plain(path: PathBuf) -> PathBuf {
+        let Some(text) = path.to_str() else {
+            return path;
+        };
+        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) if is_drive(rest) => PathBuf::from(rest),
+            _ => path,
+        }
+    }
+
+    fn is_drive(text: &str) -> bool {
+        matches!(text.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+    }
+
+    /// `C:\a` to `/C:/a`, `\\host\share` to `host/share`.
+    pub fn to_uri_path(path: &str) -> String {
+        let slashed = path.replace('\\', "/");
+        if is_drive(&slashed) {
+            format!("/{slashed}")
+        } else if let Some(share) = slashed.strip_prefix("//") {
+            share.to_owned()
+        } else {
+            slashed
+        }
+    }
+
+    pub fn from_uri_path(path: &str) -> String {
+        let local = path.strip_prefix('/').unwrap_or(path);
+        if is_drive(local) {
+            local.replace('/', r"\")
+        } else if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!(r"\\{}", path.replace('/', r"\"))
+        }
     }
 }
 
@@ -236,18 +330,42 @@ pub fn parse_ttml(ttml: &str) -> Vec<TtmlLine> {
 /// when neither an absolute XDG directory nor an absolute `$HOME` is available.
 /// Non-absolute XDG env values are ignored per the XDG Base Directory Specification.
 pub fn try_xdg_melba_path(var: &str, fallback: &str, name: &str) -> Option<PathBuf> {
-    let dir = std::env::var(var)
-        .ok()
+    let dir = std::env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|h| h.join(fallback))
-        })?;
+        .or_else(|| default_base(var, fallback))?;
     Some(dir.join("melba").join(name))
+}
+
+/// The base directory used when `var` (an `XDG_*_HOME` name) is not set:
+/// `$HOME/<under_home>`.
+#[cfg(not(windows))]
+pub fn default_base(_var: &str, under_home: &str) -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|home| home.join(under_home))
+}
+
+/// The base directory used when `var` (an `XDG_*_HOME` name) is not set.
+///
+/// Settings roam with the user in `%APPDATA%`; everything else stays on this
+/// machine. State, cache and data get a directory each, because emptying one
+/// must never reach another.
+#[cfg(windows)]
+pub fn default_base(var: &str, _under_home: &str) -> Option<PathBuf> {
+    let known = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let kind = match var {
+        "XDG_CONFIG_HOME" => return known("APPDATA"),
+        "XDG_STATE_HOME" => "state",
+        "XDG_CACHE_HOME" => "cache",
+        _ => "data",
+    };
+    Some(known("LOCALAPPDATA")?.join("melba").join(kind))
 }
 
 /// `$XDG_*_HOME/melba/<name>` with `$HOME` fallback; non-absolute XDG env values
@@ -374,6 +492,13 @@ pub fn any_frontend_active_at(path: &Path) -> bool {
     }
 }
 
+/// File name of the daemon executable.
+pub const MELBAD: &str = if cfg!(windows) {
+    "melbad.exe"
+} else {
+    "melbad"
+};
+
 /// Locate the `melbad` executable for a frontend binary:
 /// 1. Sibling `melbad` next to `current_exe` (installed / portable layout).
 /// 2. Workspace root `target/<profile>/melbad` when running an uninstalled
@@ -382,7 +507,7 @@ pub fn any_frontend_active_at(path: &Path) -> bool {
 pub fn resolve_melbad_binary(current_exe: Option<&Path>) -> PathBuf {
     if let Some(exe) = current_exe {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("melbad");
+            let sibling = dir.join(MELBAD);
             if sibling.is_file() {
                 return sibling;
             }
@@ -396,7 +521,7 @@ pub fn resolve_melbad_binary(current_exe: Option<&Path>) -> PathBuf {
                     && crates_dir.and_then(Path::file_name) == Some(std::ffi::OsStr::new("crates"))
                 {
                     if let Some(root) = repo_root {
-                        let dev_bin = root.join("target").join(profile).join("melbad");
+                        let dev_bin = root.join("target").join(profile).join(MELBAD);
                         if dev_bin.is_file() {
                             return dev_bin;
                         }
@@ -508,6 +633,38 @@ mod tests {
     }
 
     #[test]
+    fn a_local_path_survives_the_trip_through_a_uri() {
+        let path = if cfg!(windows) {
+            r"C:\Music\100% é\a b.flac"
+        } else {
+            "/music/100% é/a b.flac"
+        };
+        let uri = track_uri(path);
+        assert!(uri.starts_with("file:///") && uri.is_ascii(), "{uri}");
+        assert_eq!(file_uri_path(&uri).as_deref(), Some(path));
+        assert_eq!(file_uri_path("stream:1"), None);
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("%zz%é"), "%zz%é");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_have_one_spelling() {
+        let share = r"\\nas\music\a.flac";
+        assert_eq!(track_uri(share), "file://nas/music/a.flac");
+        assert_eq!(
+            file_uri_path("file://nas/music/a.flac").as_deref(),
+            Some(share)
+        );
+        let here = canonicalize(".").unwrap();
+        assert!(!here.to_string_lossy().starts_with(r"\\?\"), "{here:?}");
+        assert_eq!(
+            windows_path::plain(r"\\?\UNC\nas\music".into()),
+            PathBuf::from(r"\\nas\music")
+        );
+    }
+
+    #[test]
     fn frontend_lease_tracks_multiple_concurrent_holders_until_last_drops() {
         let dir = std::env::temp_dir().join(format!(
             "melba-core-lease-{}-{}",
@@ -561,12 +718,12 @@ mod tests {
         );
 
         // Workspace root melbad exists -> dev checkout fallback finds it.
-        let root_melbad = root_dir.join("melbad");
+        let root_melbad = root_dir.join(MELBAD);
         std::fs::write(&root_melbad, b"").unwrap();
         assert_eq!(resolve_melbad_binary(Some(&tui_exe)), root_melbad);
 
         // Installed sibling melbad takes highest priority.
-        let sibling_melbad = tui_dir.join("melbad");
+        let sibling_melbad = tui_dir.join(MELBAD);
         std::fs::write(&sibling_melbad, b"").unwrap();
         assert_eq!(resolve_melbad_binary(Some(&tui_exe)), sibling_melbad);
 

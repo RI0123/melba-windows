@@ -68,16 +68,7 @@ impl StreamQuality {
 }
 
 fn config_file_for_user() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".config"))
-        })?;
-    Some(base.join("melba/config.json"))
+    melba_core::try_xdg_melba_path("XDG_CONFIG_HOME", ".config", "config.json")
 }
 
 fn read_stream_quality(path: &std::path::Path) -> StreamQuality {
@@ -145,12 +136,7 @@ fn alac_service_configured_for_user() -> bool {
         std::env::var_os(variable)
             .map(std::path::PathBuf::from)
             .filter(|path| path.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(std::path::PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .map(|home| home.join(fallback))
-            })
+            .or_else(|| melba_core::default_base(variable, fallback))
     };
     match (
         xdg_dir("XDG_CONFIG_HOME", ".config"),
@@ -523,7 +509,9 @@ fn show_contents(app: &mut App, ui: &mut egui::Ui) {
             "ALAC requires an external service; installing Melba alone does not enable lossless playback.",
         )
     };
-    let alac_rows = [RowText::new(alac_title.clone(), alac_detail)];
+    // On Windows Apple's own player chooses the rendition, so neither this
+    // row nor the quality one below has anything to act on.
+    let alac_rows = [RowText::new(alac_title.clone(), alac_detail).when(!cfg!(windows))];
     if section_matches(&needle, &alac_title, &alac_rows) {
         any_visible = true;
         section(ui, &palette, &alac_title, |ui| {
@@ -550,7 +538,8 @@ fn show_contents(app: &mut App, ui: &mut egui::Ui) {
             locale,
             "Auto asks for the best rendition the release offers (hi-res when it has one), and AAC-256 when no ALAC service is configured.",
         ),
-    )];
+    )
+    .when(!cfg!(windows))];
     if section_matches(&needle, &quality_title, &quality_rows) {
         any_visible = true;
         let current = daemon_cfg.stream_quality;

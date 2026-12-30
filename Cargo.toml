@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/melba-cdm", "crates/melba-auth", "crates/melba-core"]
+members = [".", "crates/melba-cdm", "crates/melba-auth", "crates/melba-core", "crates/melba-wasapi", "crates/melba-ipc"]
 default-members = [".", "crates/melba-cdm", "crates/melba-core"]
 exclude = ["vendor/fastframe-update"]
 
@@ -12,18 +12,13 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 symphonia = { version = "0.5", default-features = false, features = ["flac", "alac", "wav", "pcm", "vorbis", "mp3", "aac", "isomp4", "caf"] }
-alsa = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
-nix = { version = "0.32", features = ["signal"] }
 plist = "1.10.1"
 roxmltree = "0.21.1"
 jsonschema = "0.66.1"
 sha2 = "0.11.1"
-dbus = "0.9"
-dbus-crossroads = "0.5"
-libc = "0.2.190"
 ureq = "3.5.1"
 wry = "0.57"
 tao = "0.37"
@@ -40,6 +35,27 @@ rpassword = "7.5.4"
 # zlib (flate2) for IDAT and crc32fast for the chunk CRCs.
 flate2 = "1"
 crc32fast = "1"
+
+[target.'cfg(not(windows))'.dependencies]
+alsa = "0.12"
+nix = { version = "0.32", features = ["signal"] }
+dbus = "0.9"
+dbus-crossroads = "0.5"
+libc = "0.2.190"
+
+[target.'cfg(windows)'.dependencies]
+# WASAPI behind the `alsa` calls the shared playback loop makes, so the loop is
+# written once; src/lib.rs imports it under that name.
+# The session bus stand-in: how frontends reach the daemon on Windows.
+melba-ipc = { path = "crates/melba-ipc" }
+melba-wasapi = { path = "crates/melba-wasapi" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 # Reuse Cargo's existing target-compiler selection for the embedded C bridge.

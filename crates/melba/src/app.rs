@@ -4855,6 +4855,22 @@ impl App {
                 MediaCommand::Raise => Some(Action::ShowWindow),
                 MediaCommand::Quit => Some(Action::Quit),
             };
+            // Before sign-in the app claims no playback of its own, but the
+            // daemon may be playing local files. MPRIS reaches it directly on
+            // Linux; here the keys arrive in this process and are passed on.
+            #[cfg(windows)]
+            if !self.local_ready && self.local.is_active() {
+                let command = match action {
+                    Some(Action::TogglePlay) => Some(PlayerCommand::Toggle),
+                    Some(Action::Next) => Some(PlayerCommand::Next),
+                    Some(Action::Previous) => Some(PlayerCommand::Previous),
+                    _ => None,
+                };
+                if let Some(command) = command {
+                    self.backend.player(command);
+                    continue;
+                }
+            }
             if let Some(action) = action {
                 self.actions.push(action);
             }
@@ -10522,8 +10538,8 @@ fn cover_error(locale: Locale, error: &crate::api::ApiError) -> String {
     }
 }
 
-// The daemon-backed runtime is currently implemented only on Linux.
-#[cfg(all(test, target_os = "linux"))]
+// The daemon-backed runtime is implemented on Linux and Windows.
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod headless_tests;
 
 #[cfg(test)]
@@ -13577,7 +13593,7 @@ mod tests {
             "hand-queued songs consumed by the jump are let go"
         );
         assert!(app.play_pending("melba:track:c"));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             // A queue selection must not start every intervening song.
             let commands = app.backend.take_player_commands();
@@ -13596,7 +13612,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn queue_jump_cost_is_one_command_regardless_of_distance() {
         let uris: Vec<String> = (0..100)

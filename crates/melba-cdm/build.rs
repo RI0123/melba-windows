@@ -1,4 +1,9 @@
 fn main() {
+    // The shim hosts the Linux Widevine module. Windows never loads one
+    // (src/lib.rs supplies the absent side), so there is nothing to compile.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        return;
+    }
     cc::Build::new()
         .cpp(true)
         .std("c++17")

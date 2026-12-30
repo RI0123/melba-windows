@@ -2,7 +2,6 @@
 //! recover, compact or otherwise modify the user's live browser database.
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use rusty_leveldb::{in_memory, LdbIterator, Options, DB};
@@ -24,9 +23,7 @@ fn digits(s: &str) -> bool {
 }
 
 fn read_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+    let file = crate::os::no_follow(fs::OpenOptions::new().read(true))
         .open(path)
         .ok()?;
     if !file.metadata().ok()?.is_file() {

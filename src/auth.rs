@@ -2,7 +2,6 @@ mod browser_storage;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -59,10 +58,7 @@ pub(crate) fn store(path: &Path, token: &str) -> Result<(), String> {
     // Create private BEFORE writing; rename replaces a symlink, never its target.
     let tmp = parent.join(format!(".token-{}", unique_id()));
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut file = crate::os::owner_only(OpenOptions::new().write(true).create_new(true))
             .open(&tmp)
             .map_err(|e| e.to_string())?;
         file.write_all(token.as_bytes())
@@ -112,11 +108,7 @@ pub fn get() -> Option<String> {
 /// rest of the suite shares.
 fn external_token(command: Option<&str>) -> Option<String> {
     let command = command.map(str::trim).filter(|value| !value.is_empty())?;
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .output()
-        .ok()?;
+    let output = crate::os::shell(command).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -133,14 +125,18 @@ fn insecure_storage(path: &Path) -> Option<String> {
     if metadata.file_type().is_symlink() {
         return Some(format!("{} is a symlink", path.display()));
     }
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Some(format!("{} is mode {:04o}", path.display(), mode));
-    }
-    let parent = path.parent()?;
-    let parent_mode = std::fs::metadata(parent).ok()?.permissions().mode() & 0o777;
-    if parent_mode & 0o077 != 0 {
-        return Some(format!("{} is mode {:04o}", parent.display(), parent_mode));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Some(format!("{} is mode {:04o}", path.display(), mode));
+        }
+        let parent = path.parent()?;
+        let parent_mode = std::fs::metadata(parent).ok()?.permissions().mode() & 0o777;
+        if parent_mode & 0o077 != 0 {
+            return Some(format!("{} is mode {:04o}", parent.display(), parent_mode));
+        }
     }
     None
 }
@@ -209,30 +205,10 @@ fn unique_id() -> String {
     )
 }
 
-pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| e.to_string())?;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
-        .and_then(|dir| dir.set_permissions(fs::Permissions::from_mode(0o700)))
-        .map_err(|e| e.to_string())
-}
+pub(crate) use crate::os::private_dir;
 
-/// Chromium-family profile dirs that may hold a MusicKit sign-in.
-/// `MELBA_AUTH_PROFILE` points at a specific profile dir (tests/override).
-///
-/// Covers every `Default`/`Profile *`/`Guest Profile` dir under each
-/// browser root — sign-ins on a secondary profile count too — plus the
-/// snap and flatpak config roots, which do not share ~/.config.
-pub fn browser_profiles() -> Vec<PathBuf> {
-    if let Some(p) = std::env::var_os("MELBA_AUTH_PROFILE") {
-        return vec![PathBuf::from(p)];
-    }
+#[cfg(not(windows))]
+fn browser_roots() -> Vec<PathBuf> {
     let mut roots = vec![];
     if let Some(cfg) = crate::config::xdg_dir("XDG_CONFIG_HOME", ".config") {
         roots.extend([
@@ -254,6 +230,36 @@ pub fn browser_profiles() -> Vec<PathBuf> {
             home.join(".var/app/com.microsoft.Edge/config/microsoft-edge"),
         ]);
     }
+    roots
+}
+
+#[cfg(windows)]
+fn browser_roots() -> Vec<PathBuf> {
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return vec![];
+    };
+    [
+        "Google/Chrome/User Data",
+        "Microsoft/Edge/User Data",
+        "Chromium/User Data",
+        "BraveSoftware/Brave-Browser/User Data",
+        "Vivaldi/User Data",
+    ]
+    .map(|root| local.join(root))
+    .into()
+}
+
+/// Chromium-family profile dirs that may hold a MusicKit sign-in.
+/// `MELBA_AUTH_PROFILE` points at a specific profile dir (tests/override).
+///
+/// Covers every `Default`/`Profile *`/`Guest Profile` dir under each
+/// browser root — sign-ins on a secondary profile count too — plus the
+/// snap and flatpak config roots, which do not share ~/.config.
+pub fn browser_profiles() -> Vec<PathBuf> {
+    if let Some(p) = std::env::var_os("MELBA_AUTH_PROFILE") {
+        return vec![PathBuf::from(p)];
+    }
+    let roots = browser_roots();
     // prefer profiles that already carry browser storage; when none do
     // (a profile created but never signed in) watch every existing one —
     // the dirs appear the moment the sign-in writes them.
@@ -325,14 +331,18 @@ fn ordered_candidates(tokens: impl Iterator<Item = String>) -> Vec<(String, u64)
 /// CLI in read-only mode so no new dependency or FFI is needed. A
 /// missing binary, profile, or database is a silent skip.
 fn firefox_dbs() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return vec![];
-    };
+    #[cfg(not(windows))]
+    let roots = std::env::var_os("HOME").map(PathBuf::from).map(|home| {
+        [
+            home.join(".mozilla/firefox"),
+            home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
+        ]
+    });
+    #[cfg(windows)]
+    let roots = std::env::var_os("APPDATA")
+        .map(|roaming| [PathBuf::from(roaming).join("Mozilla/Firefox/Profiles")]);
     let mut out = vec![];
-    for root in [
-        home.join(".mozilla/firefox"),
-        home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
-    ] {
+    for root in roots.into_iter().flatten() {
         if let Ok(rd) = fs::read_dir(&root) {
             for e in rd.flatten() {
                 let db = e
@@ -477,6 +487,8 @@ fn find_jwt(win: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     struct TestDir(PathBuf);
     impl TestDir {
@@ -495,6 +507,7 @@ mod tests {
     /// The file's own permissions are the only thing that keeps the token
     /// private, so they are checked rather than assumed: a restore from a
     /// backup with the wrong modes is a real way to end up here.
+    #[cfg(unix)]
     #[test]
     fn a_token_file_others_can_read_is_reported() {
         let dir = TestDir::new();
@@ -514,6 +527,7 @@ mod tests {
         assert_eq!(insecure_storage(&path), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_token_file_is_reported() {
         let dir = TestDir::new();
@@ -529,17 +543,25 @@ mod tests {
     /// them: the command's stdout is the token, and it is still validated.
     #[test]
     fn an_external_command_can_supply_the_token() {
+        #[cfg(unix)]
+        const PRINT: &str = "printf 'external-token'";
+        #[cfg(windows)]
+        const PRINT: &str = "set \"T=external-token\" && call echo %T%";
         assert_eq!(
-            external_token(Some("printf 'external-token'")).as_deref(),
+            external_token(Some(PRINT)).as_deref(),
             Some("external-token")
         );
         // Unset, blank, empty output, a failing command, and control
         // characters in the output are not tokens.
         assert_eq!(external_token(None), None);
         assert_eq!(external_token(Some("   ")), None);
-        assert_eq!(external_token(Some("true")), None);
-        assert_eq!(external_token(Some("false")), None);
-        assert_eq!(external_token(Some(r"printf 'a\tb'")), None);
+        #[cfg(unix)]
+        const REFUSED: [&str; 3] = ["true", "false", r"printf 'a\tb'"];
+        #[cfg(windows)]
+        const REFUSED: [&str; 3] = ["rem", "echo token & exit 1", "echo a\tb"];
+        for command in REFUSED {
+            assert_eq!(external_token(Some(command)), None, "{command}");
+        }
     }
 
     #[test]
@@ -548,21 +570,26 @@ mod tests {
         let path = dir.0.join("config/music-user-token");
         store(&path, "  fixture-token  ").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "fixture-token");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(path.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
         let victim = dir.0.join("unrelated");
         fs::write(&victim, "do not overwrite").unwrap();
         fs::remove_file(&path).unwrap();
+        // Creating a link needs a privilege on Windows; elsewhere it is tried.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&victim, &path).unwrap();
         store(&path, "replacement").unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "do not overwrite");
@@ -848,6 +875,7 @@ mod tests {
         assert!(error.contains("expired"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_directories_reject_symlinks_without_chmodding_the_target() {
         let dir = TestDir::new();

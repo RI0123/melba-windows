@@ -9,8 +9,16 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 mod commands;
+#[cfg(windows)]
+mod ipc;
+mod metadata;
 mod order;
+#[cfg(windows)]
+mod web;
 use commands::{Commands, SkipDirection};
+#[cfg(windows)]
+pub use ipc::serve;
+use metadata::{MetaValue, Metadata};
 use order::PlayOrder;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -400,6 +408,8 @@ pub fn playback_thread(shared: Arc<Shared>, rx: Receiver<Cmd>, dev: String) {
     let mut backwards = false;
     let mut stopped = false;
     let mut next_prefetch: Option<NextPrefetch> = None;
+    #[cfg(windows)]
+    let mut web_player: Option<crate::webview::MusicPlayer> = None;
     'outer: loop {
         if shared.quit.load(Ordering::SeqCst) {
             persist_queue(&shared);
@@ -720,6 +730,36 @@ pub fn playback_thread(shared: Arc<Shared>, rx: Receiver<Cmd>, dev: String) {
         // Dropping this early would stop Next/Stop from interrupting a prefetched source.
         let mut _prefetch_link = None;
         let (src, pf): (SourceFormat, audio::ProbedFile) = if let Some((cc, id)) = stream_id {
+            #[cfg(windows)]
+            let (opened, link) = {
+                // The page plays through the shared mixer. An exclusive stream
+                // left open by the previous track would keep it silent.
+                if let Some((p, _)) = stream.take() {
+                    finish_stream(&p);
+                }
+                let mut turn = web::Turn {
+                    shared: &shared,
+                    rx: &rx,
+                    backwards: &mut backwards,
+                    stopped: &mut stopped,
+                };
+                match turn.play(&mut web_player, &orig, &id) {
+                    Ok(None) => continue 'outer,
+                    Ok(Some(flow)) => match settle(&shared, flow, &mut backwards) {
+                        Settled::Quit => return,
+                        Settled::Stopped => {
+                            stopped = true;
+                            continue 'outer;
+                        }
+                        _ => continue 'outer,
+                    },
+                    Err(e) => (
+                        Err::<crate::stream::Opened, String>(e),
+                        None::<melba_cdm::operation::Registration>,
+                    ),
+                }
+            };
+            #[cfg(not(windows))]
             let (opened, link) = take_prefetched_or_open(&mut next_prefetch, &orig, &cc, &id);
             let prefetched = link.is_some();
             _prefetch_link = link;
@@ -834,107 +874,15 @@ pub fn playback_thread(shared: Arc<Shared>, rx: Receiver<Cmd>, dev: String) {
                 .map_or(0, |(_, ms)| *ms);
             shared.pos_ms.store(parked, Ordering::SeqCst);
         }
-        while shared.start_paused.load(Ordering::SeqCst) {
-            match rx.recv() {
-                Ok(Cmd::Play) | Ok(Cmd::Resume) => {
-                    shared.start_paused.store(false, Ordering::SeqCst);
-                    backwards = false;
-                }
-                Ok(Cmd::Stop) => {
-                    // A fallback Pause parked a decoder cursor. Stop discards
-                    // it as well as the displayed position before the next Play.
-                    *shared
-                        .pending_seek
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    shared.pos_ms.store(0, Ordering::SeqCst);
-                    shared.set_state(PlayState::Stopped);
-                    persist_queue(&shared);
-                }
-                Ok(command @ (Cmd::Next | Cmd::Prev)) => {
-                    drain_skips(
-                        &shared,
-                        &rx,
-                        &mut backwards,
-                        stream.as_ref().map(|(pcm, _)| pcm),
-                        SkipDirection::of(&command),
-                    );
-                    continue 'outer;
-                }
-                Ok(Cmd::SetDevice(d)) => {
-                    *shared.device.lock().unwrap_or_else(|e| e.into_inner()) = d;
-                    continue 'outer;
-                }
-                Ok(Cmd::Enqueue(ps)) => {
-                    shared
-                        .queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(ps);
-                    persist_queue(&shared);
-                }
-                Ok(Cmd::PlayNext(ps)) => play_next_queue(&shared, ps),
-                Ok(Cmd::Reorder { from, to }) => {
-                    reorder_queue(&shared, from, to);
-                    persist_queue(&shared);
-                }
-                Ok(Cmd::Clear) => {
-                    clear_queue(&shared);
-                    persist_queue(&shared);
-                }
-                Ok(Cmd::Seek(ms)) => {
-                    let index = *shared.idx.lock().unwrap_or_else(|e| e.into_inner());
-                    *shared
-                        .pending_seek
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some((index, ms));
-                    shared.set_exact_pos_ms(ms);
-                    shared.record_seeked(ms);
-                }
-                Ok(Cmd::Shuffle(on)) => shared.shuffle.store(on, Ordering::SeqCst),
-                Ok(Cmd::SetLoop(mode)) => shared.repeat.store(mode, Ordering::SeqCst),
-                Ok(Cmd::LoadTrack(i)) => {
-                    if goto_valid(&shared, i) {
-                        select_index(&shared, i);
-                        shared.start_paused.store(false, Ordering::SeqCst);
-                        continue 'outer;
-                    }
-                }
-                Ok(Cmd::PlayQueued { row, uri }) => {
-                    if select_queued(&shared, row, &uri) {
-                        continue 'outer;
-                    }
-                }
-                Ok(Cmd::Pause) => {
-                    // already paused, and nothing is open to pause
-                }
-                Ok(Cmd::LoadQueue(load)) => {
-                    // One owner for what a queue load means: the same helper the
-                    // playing loops use, so a repeated load of an unchanged queue
-                    // does not wipe the play history.
-                    apply_queue_load(&shared, load);
-                    continue 'outer;
-                }
-                Ok(Cmd::OpenUri(path)) => {
-                    let n = {
-                        let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.push(path);
-                        q.len() - 1
-                    };
-                    select_index(&shared, n);
-                    shared.start_paused.store(false, Ordering::SeqCst);
-                    persist_queue(&shared);
-                    continue 'outer;
-                }
-                Ok(Cmd::Quit) => {
-                    persist_queue_now(&shared);
-                    return;
-                }
-                Err(_) => {
-                    persist_queue_now(&shared);
-                    return;
-                }
-            }
+        match wait_while_paused(
+            &shared,
+            &rx,
+            &mut backwards,
+            stream.as_ref().map(|(pcm, _)| pcm),
+        ) {
+            Paused::Resumed => {}
+            Paused::Reselected => continue 'outer,
+            Paused::Quit => return,
         }
         if source_commands(&shared, &rx, &mut backwards, &stream, &mut stopped) {
             continue 'outer;
@@ -1040,36 +988,173 @@ pub fn playback_thread(shared: Arc<Shared>, rx: Receiver<Cmd>, dev: String) {
         shared.play_seq.fetch_add(1, Ordering::SeqCst);
         shared.set_state(PlayState::Playing);
         backwards = false;
-        match play_controlled(pcm, granted, &src, pf, &shared, &rx, &mut next_prefetch) {
-            Flow::Quit => {
-                persist_queue_now(&shared);
-                return;
+        let flow = play_controlled(pcm, granted, &src, pf, &shared, &rx, &mut next_prefetch);
+        match settle(&shared, flow, &mut backwards) {
+            Settled::Quit => return,
+            Settled::Continue => {}
+            Settled::Stopped => {
+                next_prefetch = None;
+                stopped = true;
             }
-            Flow::Ended => advance(&shared),
-            flow @ (Flow::Reload | Flow::Previous) => {
-                backwards = matches!(flow, Flow::Previous);
-                if shared.start_paused.load(Ordering::SeqCst) {
-                    next_prefetch = None;
-                    stream.take();
-                }
-            }
-            Flow::Reopen => {
+            Settled::CloseOutput => {
                 next_prefetch = None;
                 // snd_pcm_drop() stops samples, but does NOT close the ALSA
                 // handle. Close it here so a software-paused selection does
                 // not continue reserving the user's output device.
                 stream.take();
             }
-            // Cmd::Stop: hold position in the queue (no advance), stay stopped
-            // until a command selects something to play. The stream is left
-            // dropped; 'outer's reuse path prepares or reopens it.
-            Flow::Stopped => {
-                next_prefetch = None;
-                stop_selection(&shared);
-                stopped = true;
+        }
+    }
+}
+
+enum Settled {
+    Quit,
+    Continue,
+    CloseOutput,
+    Stopped,
+}
+
+/// Move the queue on from a selection that has finished playing.
+fn settle(shared: &Arc<Shared>, flow: Flow, backwards: &mut bool) -> Settled {
+    match flow {
+        Flow::Quit => {
+            persist_queue_now(shared);
+            Settled::Quit
+        }
+        Flow::Ended => {
+            advance(shared);
+            Settled::Continue
+        }
+        flow @ (Flow::Reload | Flow::Previous) => {
+            *backwards = matches!(flow, Flow::Previous);
+            if shared.start_paused.load(Ordering::SeqCst) {
+                Settled::CloseOutput
+            } else {
+                Settled::Continue
+            }
+        }
+        Flow::Reopen => Settled::CloseOutput,
+        // Cmd::Stop: hold position in the queue (no advance), stay stopped
+        // until a command selects something to play. The stream is left
+        // dropped; 'outer's reuse path prepares or reopens it.
+        Flow::Stopped => {
+            stop_selection(shared);
+            Settled::Stopped
+        }
+    }
+}
+
+enum Paused {
+    Resumed,
+    /// A command chose something else, or this selection must be opened anew.
+    Reselected,
+    Quit,
+}
+
+/// Hold a selected but unopened source until something plays or replaces it.
+fn wait_while_paused(
+    shared: &Arc<Shared>,
+    rx: &Commands,
+    backwards: &mut bool,
+    pcm: Option<&alsa::pcm::PCM>,
+) -> Paused {
+    while shared.start_paused.load(Ordering::SeqCst) {
+        match rx.recv() {
+            Ok(Cmd::Play) | Ok(Cmd::Resume) => {
+                shared.start_paused.store(false, Ordering::SeqCst);
+                *backwards = false;
+            }
+            Ok(Cmd::Stop) => {
+                // A fallback Pause parked a decoder cursor. Stop discards
+                // it as well as the displayed position before the next Play.
+                *shared
+                    .pending_seek
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                shared.pos_ms.store(0, Ordering::SeqCst);
+                shared.set_state(PlayState::Stopped);
+                persist_queue(shared);
+            }
+            Ok(command @ (Cmd::Next | Cmd::Prev)) => {
+                drain_skips(shared, rx, backwards, pcm, SkipDirection::of(&command));
+                return Paused::Reselected;
+            }
+            Ok(Cmd::SetDevice(d)) => {
+                *shared.device.lock().unwrap_or_else(|e| e.into_inner()) = d;
+                return Paused::Reselected;
+            }
+            Ok(Cmd::Enqueue(ps)) => {
+                shared
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(ps);
+                persist_queue(shared);
+            }
+            Ok(Cmd::PlayNext(ps)) => play_next_queue(shared, ps),
+            Ok(Cmd::Reorder { from, to }) => {
+                reorder_queue(shared, from, to);
+                persist_queue(shared);
+            }
+            Ok(Cmd::Clear) => {
+                clear_queue(shared);
+                persist_queue(shared);
+            }
+            Ok(Cmd::Seek(ms)) => {
+                let index = *shared.idx.lock().unwrap_or_else(|e| e.into_inner());
+                *shared
+                    .pending_seek
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((index, ms));
+                shared.set_exact_pos_ms(ms);
+                shared.record_seeked(ms);
+            }
+            Ok(Cmd::Shuffle(on)) => shared.shuffle.store(on, Ordering::SeqCst),
+            Ok(Cmd::SetLoop(mode)) => shared.repeat.store(mode, Ordering::SeqCst),
+            Ok(Cmd::LoadTrack(i)) => {
+                if goto_valid(shared, i) {
+                    select_index(shared, i);
+                    shared.start_paused.store(false, Ordering::SeqCst);
+                    return Paused::Reselected;
+                }
+            }
+            Ok(Cmd::PlayQueued { row, uri }) => {
+                if select_queued(shared, row, &uri) {
+                    return Paused::Reselected;
+                }
+            }
+            Ok(Cmd::Pause) => {
+                // already paused, and nothing is open to pause
+            }
+            Ok(Cmd::LoadQueue(load)) => {
+                // One owner for what a queue load means: the same helper the
+                // playing loops use, so a repeated load of an unchanged queue
+                // does not wipe the play history.
+                apply_queue_load(shared, load);
+                return Paused::Reselected;
+            }
+            Ok(Cmd::OpenUri(path)) => {
+                let n = {
+                    let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.push(path);
+                    q.len() - 1
+                };
+                select_index(shared, n);
+                shared.start_paused.store(false, Ordering::SeqCst);
+                persist_queue(shared);
+                return Paused::Reselected;
+            }
+            Ok(Cmd::Quit) => {
+                persist_queue_now(shared);
+                return Paused::Quit;
+            }
+            Err(_) => {
+                persist_queue_now(shared);
+                return Paused::Quit;
             }
         }
     }
+    Paused::Resumed
 }
 
 fn wait_stopped(shared: &Arc<Shared>, rx: &Commands, backwards: &mut bool) -> bool {
@@ -1163,7 +1248,11 @@ fn cache_cover(orig: &str, ext: &str, bytes: &[u8]) -> Option<String> {
     if !p.exists() {
         std::fs::write(&p, bytes).ok()?;
     }
-    Some(format!("file://{}", p.display()))
+    Some(if cfg!(windows) {
+        track_uri(&p.to_string_lossy())
+    } else {
+        format!("file://{}", p.display())
+    })
 }
 
 /// Commit one load on the playback owner, clearing seeks aimed at the old queue.
@@ -1424,22 +1513,15 @@ pub fn restore_queue(shared: &Shared) -> bool {
     true
 }
 
-fn percent_decode(s: &str) -> String {
-    let mut out = Vec::with_capacity(s.len());
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
+/// The queue entry a playable URI names: a local path, or a catalog URI as is.
+fn queue_entry(uri: &str) -> Option<PathBuf> {
+    if let Some(path) = melba_core::file_uri_path(uri) {
+        Some(path.into())
+    } else if uri.starts_with("stream:") || uri.starts_with("preview:") {
+        Some(uri.into())
+    } else {
+        None
     }
-    String::from_utf8_lossy(&out).to_string()
 }
 
 fn open_auto_result(src: &SourceFormat) -> Result<(alsa::pcm::PCM, Granted), OpenError> {
@@ -2077,6 +2159,10 @@ fn peek_upcoming_stream_uri(shared: &Shared) -> Option<String> {
 }
 
 fn maybe_prefetch_next(shared: &Shared, dur_ms: u64, pos_ms: u64, slot: &mut Option<NextPrefetch>) {
+    if cfg!(windows) {
+        // Apple's page loads its own tracks; see `web`.
+        return;
+    }
     if !should_prefetch_next(dur_ms, pos_ms) {
         if dur_ms.saturating_sub(pos_ms) > NEXT_PREFETCH_DROP_FAR_MS {
             *slot = None;
@@ -2099,6 +2185,7 @@ fn maybe_prefetch_next(shared: &Shared, dur_ms: u64, pos_ms: u64, slot: &mut Opt
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn take_prefetched_or_open(
     slot: &mut Option<NextPrefetch>,
     orig: &str,
@@ -2624,24 +2711,23 @@ fn title_from_key(key: &str) -> String {
         .unwrap_or_else(|| key.to_string())
 }
 
-fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
-    use dbus::arg::{RefArg, Variant};
-    let mut m: dbus::arg::PropMap = std::collections::HashMap::new();
-    let mut put = |k: &str, v: Box<dyn RefArg>| {
-        m.insert(k.to_string(), Variant(v));
+/// Names one playing of one track, so a controller notices a repeat.
+fn track_id(shared: &Shared) -> String {
+    let seq = shared.play_seq.load(Ordering::SeqCst);
+    format!("/org/mpris/MediaPlayer2/melba/Track/{seq}")
+}
+
+fn metadata(shared: &Shared) -> Metadata {
+    let mut m = Metadata::new();
+    let mut put = |k: &str, v: MetaValue| {
+        m.insert(k.to_string(), v);
     };
     let orig = {
         let i = *shared.idx.lock().unwrap_or_else(|e| e.into_inner());
         let q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.get(i).map(|p| p.to_string_lossy().to_string())
     };
-    let seq = shared.play_seq.load(Ordering::SeqCst);
-    put(
-        "mpris:trackid",
-        Box::new(dbus::Path::from(format!(
-            "/org/mpris/MediaPlayer2/melba/Track/{seq}"
-        ))),
-    );
+    put("mpris:trackid", MetaValue::TrackId(track_id(shared)));
     let tm = orig.as_ref().and_then(|o| {
         shared
             .meta
@@ -2652,7 +2738,7 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
     });
     put(
         "xesam:artist",
-        Box::new(
+        MetaValue::from(
             tm.as_ref()
                 .and_then(|m| m.artist.clone())
                 .map(|a| vec![a])
@@ -2661,18 +2747,18 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
     );
     put(
         "xesam:album",
-        Box::new(
+        MetaValue::from(
             tm.as_ref()
                 .and_then(|m| m.album.clone())
                 .unwrap_or_default(),
         ),
     );
     if let Some(o) = &orig {
-        put("xesam:url", Box::new(track_uri(o)));
+        put("xesam:url", MetaValue::from(track_uri(o)));
     }
     put(
         "mpris:length",
-        Box::new(if orig.is_some() {
+        MetaValue::from(if orig.is_some() {
             shared.dur_ms.load(Ordering::SeqCst) as i64 * 1000
         } else {
             0i64
@@ -2680,7 +2766,7 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
     );
     put(
         "melba:verdict",
-        Box::new(
+        MetaValue::from(
             shared
                 .verdict
                 .lock()
@@ -2692,11 +2778,11 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
     // has opened none is a paused player that is not holding the device.
     put(
         "melba:streamOpens",
-        Box::new(shared.stream_opens.load(Ordering::SeqCst)),
+        MetaValue::from(shared.stream_opens.load(Ordering::SeqCst)),
     );
     put(
         "melba:sink",
-        Box::new(
+        MetaValue::from(
             shared
                 .sink
                 .lock()
@@ -2711,14 +2797,14 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
         .as_ref()
         .filter(|source| orig.as_deref() == Some(source.path.as_str()))
     {
-        put("melba:codec", Box::new(source.codec.clone()));
-        put("melba:sampleRate", Box::new(source.rate));
-        put("melba:bitDepth", Box::new(source.bits));
-        put("melba:channels", Box::new(source.channels));
+        put("melba:codec", MetaValue::from(source.codec.clone()));
+        put("melba:sampleRate", MetaValue::from(source.rate));
+        put("melba:bitDepth", MetaValue::from(source.bits));
+        put("melba:channels", MetaValue::from(source.channels));
     }
     put(
         "melba:device",
-        Box::new(
+        MetaValue::from(
             shared
                 .device
                 .lock()
@@ -2728,20 +2814,23 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
     );
     put(
         "melba:volume",
-        Box::new(f64::from_bits(shared.volume.load(Ordering::SeqCst))),
+        MetaValue::from(f64::from_bits(shared.volume.load(Ordering::SeqCst))),
     );
     put(
         "melba:daemonVersion",
-        Box::new(env!("CARGO_PKG_VERSION").to_string()),
+        MetaValue::from(env!("CARGO_PKG_VERSION").to_string()),
     );
     put(
         "melba:streamOpens",
-        Box::new(shared.stream_opens.load(Ordering::SeqCst)),
+        MetaValue::from(shared.stream_opens.load(Ordering::SeqCst)),
     );
-    put("melba:xruns", Box::new(shared.xruns.load(Ordering::SeqCst)));
+    put(
+        "melba:xruns",
+        MetaValue::from(shared.xruns.load(Ordering::SeqCst)),
+    );
     put(
         "melba:queue",
-        Box::new(
+        MetaValue::from(
             shared
                 .queue
                 .lock()
@@ -2753,9 +2842,12 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
     );
     put(
         "melba:idx",
-        Box::new(*shared.idx.lock().unwrap_or_else(|e| e.into_inner()) as u32),
+        MetaValue::from(*shared.idx.lock().unwrap_or_else(|e| e.into_inner()) as u32),
     );
-    put("melba:nextIndices", Box::new(planned_indices(shared)));
+    put(
+        "melba:nextIndices",
+        MetaValue::from(planned_indices(shared)),
+    );
     {
         let paths: Vec<String> = shared
             .queue
@@ -2767,7 +2859,7 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
         let titles = shared.titles.lock().unwrap_or_else(|e| e.into_inner());
         put(
             "xesam:title",
-            Box::new(if let Some(o) = orig.as_ref() {
+            MetaValue::from(if let Some(o) = orig.as_ref() {
                 titles.get(o).cloned().unwrap_or_else(|| {
                     shared
                         .title
@@ -2781,7 +2873,7 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
         );
         put(
             "melba:titles",
-            Box::new(
+            MetaValue::from(
                 paths
                     .iter()
                     .map(|k| titles.get(k).cloned().unwrap_or_else(|| title_from_key(k)))
@@ -2793,7 +2885,7 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
         let meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
         put(
             "melba:artists",
-            Box::new(
+            MetaValue::from(
                 paths
                     .iter()
                     .map(|k| {
@@ -2814,7 +2906,7 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
         let arts = shared.art_urls.lock().unwrap_or_else(|e| e.into_inner());
         put(
             "mpris:artUrl",
-            Box::new(if let Some(o) = orig.as_ref() {
+            MetaValue::from(if let Some(o) = orig.as_ref() {
                 arts.get(o)
                     .cloned()
                     .or_else(|| tm.as_ref().and_then(|m| m.art_url.clone()))
@@ -2831,7 +2923,7 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
         );
         put(
             "melba:artUrls",
-            Box::new(
+            MetaValue::from(
                 paths
                     .iter()
                     .zip(fallback_art_urls)
@@ -2843,8 +2935,14 @@ fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
     m
 }
 
+#[cfg(not(windows))]
+fn metadata_map(shared: &Shared) -> dbus::arg::PropMap {
+    metadata::prop_map(metadata(shared))
+}
+
 /// Serve org.mpris.MediaPlayer2.melba on the session bus. Blocking; runs until
 /// Quit. `ctl` sends verbs into the playback thread.
+#[cfg(not(windows))]
 pub fn serve(
     shared: Arc<Shared>,
     tx: Sender<Cmd>,
@@ -2974,11 +3072,7 @@ pub fn serve(
                 // spec: SetPosition on a stale trackid does nothing —
                 // a controller that seeks a track we already left must
                 // not move the new one
-                let cur = format!(
-                    "/org/mpris/MediaPlayer2/melba/Track/{}",
-                    s.shared.play_seq.load(Ordering::SeqCst)
-                );
-                if o.to_string() != cur {
+                if o.to_string() != track_id(&s.shared) {
                     return Ok(());
                 }
                 let target = (x / 1000).max(0) as u64;
@@ -2995,16 +3089,10 @@ pub fn serve(
             ("s",),
             (),
             move |_, _: &mut St, (uri,): (String,)| {
-                if let Some(p) = uri.strip_prefix("file://") {
-                    let dec = percent_decode(p);
+                if let Some(entry) = queue_entry(&uri) {
                     txp.lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .send(Cmd::OpenUri(dec.into()))
-                        .ok();
-                } else if uri.starts_with("preview:") || uri.starts_with("stream:") {
-                    txp.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .send(Cmd::OpenUri(uri.into()))
+                        .send(Cmd::OpenUri(entry))
                         .ok();
                 } else if crate::frontend::is_link(&uri) {
                     crate::frontend::forward(Some(&uri))
@@ -3026,18 +3114,7 @@ pub fn serve(
                 if uris.is_empty() || index as usize >= uris.len() {
                     return Err(dbus::MethodErr::invalid_arg("queue selection out of range"));
                 }
-                let paths: Option<Vec<PathBuf>> = uris
-                    .iter()
-                    .map(|uri| {
-                        if let Some(path) = uri.strip_prefix("file://") {
-                            Some(percent_decode(path).into())
-                        } else if uri.starts_with("stream:") || uri.starts_with("preview:") {
-                            Some(uri.into())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                let paths: Option<Vec<PathBuf>> = uris.iter().map(|uri| queue_entry(uri)).collect();
                 let paths =
                     paths.ok_or_else(|| dbus::MethodErr::invalid_arg("unsupported queue URI"))?;
                 txp.lock()
@@ -3138,18 +3215,7 @@ pub fn serve(
             ("as",),
             (),
             move |_, _: &mut St, (uris,): (Vec<String>,)| {
-                let ps: Vec<PathBuf> = uris
-                    .iter()
-                    .filter_map(|u| {
-                        if let Some(p) = u.strip_prefix("file://") {
-                            Some(percent_decode(p).into())
-                        } else if u.starts_with("preview:") || u.starts_with("stream:") {
-                            Some(u.into())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                let ps: Vec<PathBuf> = uris.iter().filter_map(|u| queue_entry(u)).collect();
                 if !ps.is_empty() {
                     txp.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3167,18 +3233,7 @@ pub fn serve(
             ("as",),
             (),
             move |_, _: &mut St, (uris,): (Vec<String>,)| {
-                let ps: Vec<PathBuf> = uris
-                    .iter()
-                    .filter_map(|u| {
-                        if let Some(p) = u.strip_prefix("file://") {
-                            Some(percent_decode(p).into())
-                        } else if u.starts_with("preview:") || u.starts_with("stream:") {
-                            Some(u.into())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                let ps: Vec<PathBuf> = uris.iter().filter_map(|u| queue_entry(u)).collect();
                 if !ps.is_empty() {
                     txp.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3555,6 +3610,10 @@ mod title_from_key_tests {
 
 #[cfg(test)]
 mod tests {
+    fn published(shared: &super::Shared) -> serde_json::Value {
+        serde_json::to_value(super::metadata(shared)).unwrap()
+    }
+
     use super::reorder_idx;
     use std::{path::PathBuf, sync::atomic::Ordering};
 
@@ -3962,7 +4021,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push("stream:123".into());
-        assert!(!super::metadata_map(&shared).contains_key("melba:codec"));
+        assert!(published(&shared).get("melba:codec").is_none());
         for (codec, rate, bits) in [("alac", 96000, 24), ("mp4a", 44100, 16)] {
             *shared.source.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(crate::audio::SourceFormat {
@@ -3973,15 +4032,15 @@ mod tests {
                     channels: 2,
                     dur_ms: 1000,
                 });
-            let meta = super::metadata_map(&shared);
-            assert_eq!(meta["melba:codec"].0.as_str(), Some(codec));
-            assert_eq!(meta["melba:sampleRate"].0.as_u64(), Some(u64::from(rate)));
-            assert_eq!(meta["melba:bitDepth"].0.as_u64(), Some(u64::from(bits)));
-            assert_eq!(meta["melba:channels"].0.as_u64(), Some(2));
+            let meta = published(&shared);
+            assert_eq!(meta["melba:codec"].as_str(), Some(codec));
+            assert_eq!(meta["melba:sampleRate"].as_u64(), Some(u64::from(rate)));
+            assert_eq!(meta["melba:bitDepth"].as_u64(), Some(u64::from(bits)));
+            assert_eq!(meta["melba:channels"].as_u64(), Some(2));
         }
         shared.queue.lock().unwrap_or_else(|e| e.into_inner())[0] = "stream:456".into();
         assert!(
-            !super::metadata_map(&shared).contains_key("melba:codec"),
+            published(&shared).get("melba:codec").is_none(),
             "the next track must not inherit the previous stream's quality while opening"
         );
     }
@@ -4012,18 +4071,32 @@ mod tests {
         let (ready, started) = mpsc::channel();
         let reader = shared.clone();
         let worker = std::thread::spawn(move || {
+            #[cfg(not(windows))]
             let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            #[cfg(windows)]
+            let tid = 0;
             ready.send(tid).unwrap();
-            super::metadata_map(&reader)
+            published(&reader)
         });
         let tid = started.recv_timeout(Duration::from_secs(2)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut waiting_for_artwork = false;
+        #[cfg(windows)]
+        let mut held = 0;
         while Instant::now() < deadline {
             let publishing = matches!(shared.titles.try_lock(), Err(TryLockError::WouldBlock));
-            let wait =
-                std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan")).unwrap_or_default();
-            if publishing && wait.contains("futex") {
+            #[cfg(not(windows))]
+            let blocked = std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
+                .unwrap_or_default()
+                .contains("futex");
+            // Without a way to see what a thread waits for: the titles stay
+            // locked far longer than building the dictionary takes.
+            #[cfg(windows)]
+            let blocked = {
+                held = if publishing { held + 1 } else { 0 };
+                held > 50 + tid
+            };
+            if publishing && blocked {
                 waiting_for_artwork = true;
                 break;
             }
@@ -4043,9 +4116,9 @@ mod tests {
             "metadata remained locked while the reader waited for artwork"
         );
         let urls: Vec<_> = result["melba:artUrls"]
-            .0
-            .as_iter()
+            .as_array()
             .unwrap()
+            .iter()
             .map(|value| value.as_str().unwrap().to_owned())
             .collect();
         assert_eq!(urls, ["fixture:art"]);
@@ -4158,12 +4231,12 @@ mod tests {
         // Cursor moved past end of queue (e.g., track finished or failed probe).
         *shared.idx.lock().unwrap_or_else(|e| e.into_inner()) = 1;
 
-        let meta = super::metadata_map(&shared);
-        assert!(!meta.contains_key("xesam:url"));
-        assert!(!meta.contains_key("melba:codec"));
-        assert_eq!(meta["xesam:title"].0.as_str(), Some(""));
-        assert_eq!(meta["mpris:artUrl"].0.as_str(), Some(""));
-        assert_eq!(meta["mpris:length"].0.as_i64(), Some(0));
+        let meta = published(&shared);
+        assert!(meta.get("xesam:url").is_none());
+        assert!(meta.get("melba:codec").is_none());
+        assert_eq!(meta["xesam:title"].as_str(), Some(""));
+        assert_eq!(meta["mpris:artUrl"].as_str(), Some(""));
+        assert_eq!(meta["mpris:length"].as_i64(), Some(0));
 
         // clear_current_metadata resets the backing fields as well.
         super::clear_current_metadata(&shared);
@@ -4322,10 +4395,10 @@ mod tests {
             );
         *shared.idx.lock().unwrap_or_else(|e| e.into_inner()) = 1;
 
-        let meta = super::metadata_map(&shared);
-        assert_eq!(meta["xesam:title"].0.as_str(), Some("Artist B — Second"));
+        let meta = published(&shared);
+        assert_eq!(meta["xesam:title"].as_str(), Some("Artist B — Second"));
         assert_eq!(
-            meta["mpris:artUrl"].0.as_str(),
+            meta["mpris:artUrl"].as_str(),
             Some("https://example/second.jpg")
         );
 
@@ -4338,8 +4411,8 @@ mod tests {
             .push("stream:third".into());
         *shared.idx.lock().unwrap_or_else(|e| e.into_inner()) = 2;
         super::sync_current_metadata(&shared, "stream:third");
-        let meta = super::metadata_map(&shared);
-        assert_eq!(meta["xesam:title"].0.as_str(), Some(""));
-        assert_eq!(meta["mpris:artUrl"].0.as_str(), Some(""));
+        let meta = published(&shared);
+        assert_eq!(meta["xesam:title"].as_str(), Some(""));
+        assert_eq!(meta["mpris:artUrl"].as_str(), Some(""));
     }
 }

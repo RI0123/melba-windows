@@ -74,6 +74,7 @@ fn status_never_prints_the_token_or_its_prefix() {
     assert!(output.stderr.is_empty());
 }
 
+#[cfg(not(windows))]
 #[test]
 fn wrapper_password_is_hidden_and_terminal_restored() {
     let output = Command::new("python3")
@@ -92,6 +93,7 @@ fn wrapper_password_is_hidden_and_terminal_restored() {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn gui_restore_cannot_complete_from_a_saved_binding_without_native_authentication() {
     use sha2::{Digest, Sha256};
@@ -150,6 +152,7 @@ fn invalid_set_fails_without_replacing_an_existing_token() {
 /// wrapper out of use until a valid sign-in completes. Clearing the local
 /// sign-in state must release that tombstone, or one failed live attempt would
 /// strand playback with no supported way back.
+#[cfg(not(windows))]
 #[test]
 fn clearing_sign_in_forgets_a_failed_binding() {
     let sandbox = Sandbox::new();

@@ -1,4 +1,6 @@
 //! Exercise the daemon's real D-Bus receiver and decoder without an account or hardware.
+// D-Bus transport; tests/pipe_transport.rs is the Windows counterpart.
+#![cfg(not(windows))]
 use dbus::blocking::{stdintf::org_freedesktop_dbus::Properties, Connection};
 use std::{
     path::PathBuf,

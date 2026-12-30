@@ -4,6 +4,8 @@
 //! exits. No real wrapper binary and no Apple ID are involved: `run` is a
 //! shell script that execs a small `mid` (fork + execve, same shape as
 //! upstream's launcher) which execs `final`.
+// The managed wrapper is Linux software.
+#![cfg(not(windows))]
 
 /// A per-call serial number, so two sandboxes created in the same instant on
 /// two test threads cannot pick the same path.

@@ -103,6 +103,16 @@ pub fn collection(name: &str, tracks: Vec<Track>, kind: &str, locator: &str) -> 
     }
 }
 
+/// A `file://` URI for a path. Linux documents have always carried the path as
+/// it is; a Windows path is not a URI path without conversion.
+fn plain_uri(path: &Path) -> String {
+    if cfg!(windows) {
+        melba_core::track_uri(&path.to_string_lossy())
+    } else {
+        format!("file://{}", path.display())
+    }
+}
+
 // ---- directory scan --------------------------------------------------------
 
 const AUDIO_EXT: &[&str] = &[
@@ -116,7 +126,7 @@ pub fn scan_dir(dir: &Path) -> Result<Collection, String> {
     // follows links, so without a visited set dir->link->parent loops forever
     let mut seen = std::collections::HashSet::new();
     while let Some(d) = stack.pop() {
-        let real = std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
+        let real = melba_core::canonicalize(&d).unwrap_or_else(|_| d.clone());
         if !seen.insert(real) {
             continue;
         }
@@ -145,12 +155,12 @@ pub fn scan_dir(dir: &Path) -> Result<Collection, String> {
         &format!("{} (scan)", dir.display()),
         tracks,
         "directory-scan",
-        &format!("file://{}", dir.display()),
+        &plain_uri(dir),
     ))
 }
 
 fn track_from_file(p: &Path) -> Option<Track> {
-    let uri = format!("file://{}", p.canonicalize().ok()?.display());
+    let uri = plain_uri(&melba_core::canonicalize(p).ok()?);
     let src = crate::audio::probe_source(p.to_str()?).ok();
     let mut props = std::collections::BTreeMap::new();
     let mut title = p
@@ -313,7 +323,7 @@ fn import_xspf(path: &Path) -> Result<Collection, String> {
         &path.file_stem().unwrap_or_default().to_string_lossy(),
         tracks,
         "xspf",
-        &format!("file://{}", path.display()),
+        &plain_uri(path),
     ))
 }
 
@@ -338,7 +348,7 @@ fn import_m3u(path: &Path) -> Result<Collection, String> {
         {
             l.to_string()
         } else {
-            format!("file://{}", base.join(l).display())
+            plain_uri(&base.join(l))
         };
         tracks.push(Track {
             id: stable_id(&loc),
@@ -360,7 +370,7 @@ fn import_m3u(path: &Path) -> Result<Collection, String> {
         &path.file_stem().unwrap_or_default().to_string_lossy(),
         tracks,
         "m3u",
-        &format!("file://{}", path.display()),
+        &plain_uri(path),
     ))
 }
 
@@ -395,7 +405,7 @@ fn import_itunes(path: &Path) -> Result<Collection, String> {
         &path.file_stem().unwrap_or_default().to_string_lossy(),
         tracks,
         "itunes-xml",
-        &format!("file://{}", path.display()),
+        &plain_uri(path),
     ))
 }
 

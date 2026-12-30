@@ -263,28 +263,12 @@ impl MusicKit {
     }
 
     fn dev_cache_path() -> Option<std::path::PathBuf> {
-        std::env::var("XDG_CACHE_HOME")
-            .map(std::path::PathBuf::from)
-            .ok()
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| format!("{h}/.cache").into())
-            })
-            .map(|p: std::path::PathBuf| p.join("melba").join("dev-token"))
+        melba_core::try_xdg_melba_path("XDG_CACHE_HOME", ".cache", "dev-token")
     }
 
     /// `~/.config/melba/music-user-token` (XDG config dir).
     pub fn token_path() -> Option<std::path::PathBuf> {
-        std::env::var("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .ok()
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| format!("{h}/.config").into())
-            })
-            .map(|p: std::path::PathBuf| p.join("melba").join("music-user-token"))
+        melba_core::try_xdg_melba_path("XDG_CONFIG_HOME", ".config", "music-user-token")
     }
 
     pub fn user_token() -> Option<String> {

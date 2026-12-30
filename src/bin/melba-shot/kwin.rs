@@ -45,7 +45,7 @@ fn encode_png(width: u32, height: u32, stride: usize, pixels: &[u8]) -> Vec<u8> 
     out
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = std::env::args().nth(1).expect("usage: shot <out.png>");
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
