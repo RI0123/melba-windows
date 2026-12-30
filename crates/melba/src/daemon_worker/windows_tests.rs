@@ -128,3 +128,43 @@ fn state_and_commands_cross_the_pipe() {
         Event::Error(message) if message == "The queue selection is no longer valid."
     )));
 }
+
+/// The app forgets its player when signed out, so each sign-in must offer it
+/// again, and a daemon that starts late must still be offered.
+#[test]
+fn every_sign_in_offers_the_player_again() {
+    let (service, _turn) = private_service();
+    let (events, received) = std::sync::mpsc::channel();
+    let mut worker = worker(events);
+    let offers = || {
+        received
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Playback(LocalPlayback::Ready { .. }) => Some(true),
+                Event::Playback(_) => Some(false),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    worker.announce_playback();
+    worker.announce_playback();
+    assert_eq!(offers(), [false], "no daemon yet, said once");
+
+    let _calls = fake_daemon(&service);
+    assert!(worker.poll_daemon());
+    worker.announce_playback();
+    worker.announce_playback();
+    assert_eq!(offers(), [true], "a late daemon, said once");
+
+    let command = std::process::Command::new("melba-test-no-such-program");
+    let (auth_events, _auth) = tokio::sync::mpsc::unbounded_channel();
+    worker.sign_in = Some(crate::daemon_sign_in::SignIn::start(
+        0,
+        false,
+        command,
+        auth_events,
+    ));
+    worker.authentication_event(0, melba_auth::Event::Complete);
+    worker.announce_playback();
+    assert_eq!(offers(), [true], "signed in: offered again");
+}

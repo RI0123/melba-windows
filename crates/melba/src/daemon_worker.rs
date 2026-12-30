@@ -174,7 +174,8 @@ pub struct DaemonWorker {
     trackid: String,
     codec: String,
     device_name: String,
-    emitted_ready: bool,
+    /// What the app was last told about local playback since signing in.
+    announced_ready: Option<bool>,
     /// Last reachability published, so only transitions reach the app.
     last_network: Option<bool>,
     authed: bool,
@@ -382,7 +383,7 @@ impl DaemonWorker {
             trackid: String::new(),
             codec: String::new(),
             device_name: String::new(),
-            emitted_ready: false,
+            announced_ready: None,
             last_network: None,
             authed: false,
             auth_ticks: 0,
@@ -725,6 +726,28 @@ impl DaemonWorker {
     fn set_prop<T: dbus::arg::Arg + dbus::arg::Append + 'static>(&self, name: &str, value: T) {
         if let Some(proxy) = self.proxy() {
             let _ = proxy.set(IFACE, name, value);
+        }
+    }
+
+    /// Tell the app whether this computer can play, once per sign-in. A daemon
+    /// that answers late is still announced; one lost later is not taken back,
+    /// because the app holds requests while it reconnects.
+    fn announce_playback(&mut self) {
+        let reachable = self.local.connected;
+        if self
+            .announced_ready
+            .is_some_and(|ready| ready || !reachable)
+        {
+            return;
+        }
+        self.announced_ready = Some(reachable);
+        if reachable {
+            self.emit(Event::Playback(LocalPlayback::Ready {
+                device_id: "melbad".into(),
+            }));
+            self.emit(Event::Local(Box::new(self.local.clone())));
+        } else {
+            self.emit(Event::Playback(LocalPlayback::Unavailable));
         }
     }
 
@@ -1369,6 +1392,8 @@ impl DaemonWorker {
             melba_auth::Event::Complete => {
                 self.sign_in.take();
                 self.authed = true;
+                // Being signed out withdrew the player from the app.
+                self.announced_ready = None;
                 AuthStatus::Connected {
                     username: "Apple Music".into(),
                 }
@@ -1906,20 +1931,7 @@ impl DaemonWorker {
                         self.authed = false;
                         self.emit(Event::Auth(AuthStatus::SignedOut));
                     }
-                    if !self.emitted_ready {
-                        self.emitted_ready = true;
-                        let reachable = self.local.connected;
-                        self.emit(Event::Playback(if reachable {
-                            LocalPlayback::Ready {
-                                device_id: "melbad".into(),
-                            }
-                        } else {
-                            LocalPlayback::Unavailable
-                        }));
-                        if reachable {
-                            self.emit(Event::Local(Box::new(self.local.clone())));
-                        }
-                    }
+                    self.announce_playback();
                 }
             }
         }

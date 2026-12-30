@@ -47,7 +47,6 @@ pub(crate) fn page(context: &mut WebContext) -> WebViewBuilder<'_> {
         .with_new_window_req_handler(|_, _| NewWindowResponse::Allow)
 }
 
-/// The installed WebView2 runtime, for `melbad doctor`.
 /// The process that started process `id`.
 fn parent_of(id: u32) -> Option<u32> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -142,6 +141,7 @@ pub(crate) fn end_with_us(view: &wry::WebView) -> Result<(), String> {
     Ok(())
 }
 
+/// The installed WebView2 runtime, for `melbad doctor`.
 pub fn runtime() -> Result<String, String> {
     wry::webview_version()
         .map(|version| format!("WebView2 {version}"))
